@@ -110,84 +110,11 @@ def simulate(d,s,capital,fee,slip,exposure,stop_mult,target_mult):
     a=np.array(curve); wins=sum(x>0 for x in trades); losses=-sum(x for x in trades if x<0); gains=sum(x for x in trades if x>0)
     return {'Retorno %':(cash/capital-1)*100,'Operações':len(trades),'Acerto %':100*wins/len(trades) if trades else 0,'Drawdown %':100*np.min(a/np.maximum.accumulate(a)-1),'PF':gains/losses if losses else (float('inf') if gains else 0),'Custos USDT':costs,'Saldo':cash},curve
 
-# Futures: somente dados públicos; independente da validação Spot.
-FBASE='https://fapi.binance.com'
-def fapi(path, **params):
-    r=requests.get(FBASE+path,params=params,timeout=12)
-    r.raise_for_status(); return r.json()
-@st.cache_data(ttl=300)
-def funiverse():
-    allowed={s['symbol'] for s in fapi('/fapi/v1/exchangeInfo')['symbols'] if s['status']=='TRADING' and s['contractType']=='PERPETUAL' and s['quoteAsset']=='USDT'}
-    return [x['symbol'] for x in sorted(fapi('/fapi/v1/ticker/24hr'),key=lambda x:float(x['quoteVolume']),reverse=True) if x['symbol'] in allowed][:50]
-@st.cache_data(ttl=20,max_entries=200)
-def fload(symbol,tf):
-    raw=fapi('/fapi/v1/klines',symbol=symbol,interval=tf,limit=250)
-    d=pd.DataFrame(raw,columns=['Time','Open','High','Low','Close','Volume','End','Quote','Trades','Buy','BuyQuote','Ignore'])
-    for c in ['Open','High','Low','Close','Volume','Quote','Buy']: d[c]=pd.to_numeric(d[c])
-    d=d[d.End<int(time.time()*1000)].sort_values('Time').reset_index(drop=True)
-    if len(d)<100 or (d.Time.diff().dropna()!=SEC[tf]*1000).any(): raise ValueError('Velas insuficientes ou com lacunas')
-    return indicators(d)
-def fscan(symbol,tf):
-    d=fload(symbol,tf); r=d.iloc[-1]; p=d.iloc[-2]
-    if not np.isfinite([r.rsi,r.adx,r.atr,r.vol,r.macd,r.signal,r.e9,r.e21]).all(): raise ValueError('Indicadores indisponíveis')
-    fresh=0<=time.time()*1000-r.End<=SEC[tf]*1000+30000
-    long=[r.e9>r.e21,r.macd>r.signal,50<r.rsi<70,r.adx>=20,r.vol>=1]
-    short=[r.e9<r.e21,r.macd<r.signal,30<r.rsi<50,r.adx>=20,r.vol>=1]
-    event='LONG' if all(long) else 'SHORT' if all(short) else 'Aguardar'
-    if not fresh: event='Dados atrasados'
-    return {'Moeda':symbol,'Preço':r.Close,'Tendência':'Alta' if r.e9>r.e21 else 'Baixa' if r.e9<r.e21 else 'Neutra','LONG critérios':sum(long),'SHORT critérios':sum(short),'Evento':event,'RSI':round(r.rsi,2),'ADX':round(r.adx,2),'Volume x':round(r.vol,2),'ATR %':round(r.atr_pct*100,3),'Compra agressora %':round(100*r.Buy/r.Volume,2) if r.Volume else None,'Vela':int(r.End)},d,long,short
-
-def futures_page():
-    st.subheader('Binance Futures USDT-M — radar experimental')
-    st.warning('Sinais técnicos NÃO VALIDADOS em futuros. Nenhuma ordem é enviada. Pontuação não é probabilidade de lucro.')
-    try: symbols=funiverse()
-    except Exception as e: st.error(f'API Futures indisponível: {e}. Nenhum sinal gerado.'); return
-    if not symbols: st.error('Nenhum contrato disponível'); return
-    tf=st.selectbox('Intervalo Futures',list(SEC),index=1)
-    count=st.selectbox('Contratos no radar',[5,10,20,50],index=1)
-    symbol=st.selectbox('Detalhes do contrato',symbols)
-    auto=st.toggle('Atualizar Futures a cada 30 segundos',value=True)
-    if 'f_events' not in st.session_state: st.session_state.f_events={}
-    @st.fragment(run_every='30s' if auto else None)
-    def panel():
-        st.button('Consultar Futures agora')
-        rows=[]; details={}
-        for s in dict.fromkeys([symbol]+symbols[:count]):
-            try:
-                result=fscan(s,tf); row=result[0]; rows.append(row); details[s]=result
-                if row['Evento'] in ('LONG','SHORT'):
-                    key=(s,tf,row['Vela'],row['Evento']); st.session_state.f_events.setdefault(key,{**row,'Intervalo':tf})
-            except Exception as e: rows.append({'Moeda':s,'Evento':'Indisponível','Erro':str(e)})
-        st.caption('Consulta '+pd.Timestamp.now(tz='America/Sao_Paulo').strftime('%H:%M:%S'))
-        table=pd.DataFrame(rows); st.dataframe(table.drop(columns=['Vela'],errors='ignore'),hide_index=True)
-        for row in rows:
-            if row['Evento'] in ('LONG','SHORT'): st.info(f"{row['Moeda']} | {row['Evento']} experimental | {tf}")
-        if symbol in details:
-            row,d,l,s=details[symbol]; r=d.iloc[-1]
-            st.metric('Último fechamento USDT',f'{r.Close:.8g}')
-            st.write('Estado:',row['Evento'],'| Tendência:',row['Tendência'])
-            st.caption('Fechamento: '+str(pd.to_datetime(r.End,unit='ms',utc=True).tz_convert('America/Sao_Paulo')))
-            st.dataframe(pd.DataFrame({'Critério':['EMA 9/21','MACD','RSI','ADX ≥ 20','Volume ≥ média'],'LONG':l,'SHORT':s}),hide_index=True)
-            st.caption('Critérios simultâneos; sem cruzamento obrigatório. Não representam probabilidade.')
-            if row['Evento'] in ('LONG','SHORT'):
-                direction=1 if row['Evento']=='LONG' else -1
-                st.write('Referência hipotética (fechamento):',r.Close,'| Stop simulado:',r.Close-direction*2*r.atr,'| Alvo simulado:',r.Close+direction*3*r.atr)
-            fig=go.Figure(go.Candlestick(x=pd.to_datetime(d.Time,unit='ms',utc=True),open=d.Open,high=d.High,low=d.Low,close=d.Close))
-            for c in ['e9','e21']: fig.add_scatter(x=pd.to_datetime(d.Time,unit='ms',utc=True),y=d[c],name=c)
-            fig.update_layout(xaxis_rangeslider_visible=False,height=400); st.plotly_chart(fig,use_container_width=True)
-        hist=pd.DataFrame(list(st.session_state.f_events.values()))
-        st.subheader('Histórico de alertas Futures'); st.dataframe(hist,hide_index=True)
-        st.download_button('Baixar alertas Futures',hist.to_csv(index=False),'futures_alertas.csv')
-        st.caption('Alertas visuais, por vela fechada, apenas durante a sessão aberta. Sem garantia de entrega. Funding, liquidação e execução real não simulados.')
-    panel()
-
-st.title('📡 PL Trader AI 8.0 PRO'); st.caption('Binance Spot e Futures • laboratório experimental • nenhuma ordem real')
+st.title('📡 PL Trader AI 8.0 PRO'); st.caption('Binance Spot • laboratório experimental • nenhuma ordem real')
 for k,v in [('approved',{}),('paper',{}),('events',[])]:
     if k not in st.session_state: st.session_state[k]=v
-page=st.radio('Menu',['Futures','Radar','Gráfico','Backtest Pro','Paper Trading','Histórico'],horizontal=True)
-if page=='Futures':
-    futures_page()
-elif page=='Backtest Pro':
+page=st.radio('Menu',['Radar','Gráfico','Backtest Pro','Paper Trading','Histórico'],horizontal=True)
+if page=='Backtest Pro':
     symbols=st.multiselect('Pares Binance',['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT','ADAUSDT','LINKUSDT','DOGEUSDT'],default=['BTCUSDT'])
     tfs=st.multiselect('Intervalos',list(SEC),default=['15m'])
     days=st.selectbox('Dias',[30,60,90,180],index=2)
@@ -253,20 +180,16 @@ elif page=='Radar':
     @st.fragment(run_every='60s' if auto else None)
     def radar():
         st.button('Atualizar radar')
-        def scan(s):
-            try:
-                r=load(s,'1m').iloc[-1]; fresh=time.time()*1000-r.End<120000
-                return {'Moeda':s,'Preço':r.Close,'RSI':r.rsi,'ADX':r.adx,'ATR %':r.atr_pct*100,'Volume x':r.vol,'Evento':('Rompimento' if r.Close>r.res else 'Observação') if fresh else 'Atrasado','Operacional':'Bloqueado' if (s,'1m') not in st.session_state.approved else 'Consultar Paper Trading'}
-            except Exception: return {'Moeda':s,'Evento':'Indisponível'}
         try:
             # Threads não acessam estado Streamlit.
             approved=set(st.session_state.approved)
             def worker(s):
                 try:
                     r=load(s,'1m').iloc[-1]; fresh=time.time()*1000-r.End<120000
-                    return {'Moeda':s,'Preço':r.Close,'RSI':r.rsi,'ADX':r.adx,'ATR %':r.atr_pct*100,'Volume x':r.vol,'Evento':('Rompimento' if r.Close>r.res else 'Observação') if fresh else 'Atrasado','Operacional':'Consultar Paper Trading' if any(k[0]==s for k in approved) and fresh else 'Bloqueado'}
-                except Exception: return {'Moeda':s,'Evento':'Indisponível'}
+                    return {'Moeda':s,'Preço':r.Close,'RSI':r.rsi,'ADX':r.adx,'ATR %':r.atr_pct*100,'Volume x':r.vol,'Evento':('Rompimento' if r.Close>r.res else 'Observação') if fresh else 'Atrasado','Operacional':'Consultar Paper Trading' if (s,'1m') in approved and fresh else 'Bloqueado','Motivo':'Dados atrasados' if not fresh else ('Sem aprovação em 1m' if (s,'1m') not in approved else 'Aprovado em 1m')}
+                except Exception: return {'Moeda':s,'Evento':'Indisponível','Operacional':'Bloqueado','Motivo':'Falha ao consultar dados'}
             with ThreadPoolExecutor(max_workers=4) as pool: rows=list(pool.map(worker,universe()[:count]))
+            st.caption('Radar 1m • consulta: '+pd.Timestamp.now(tz='America/Sao_Paulo').strftime('%H:%M:%S'))
             st.dataframe(pd.DataFrame(rows),hide_index=True)
         except Exception as e: st.error(str(e))
     radar()
@@ -325,6 +248,34 @@ elif page=='Paper Trading':
                     p['pending']=bool(s[i]) and not p['qty']; p['last']=int(u.End)
                 if not new and not p['qty']: p['pending']=bool(s[-1])
                 st.metric('Patrimônio fictício',f"{p['cash']+p['qty']*r.Close*(1-cfg['fee'])*(1-cfg['slip']):.2f} USDT"); st.write('Posição aberta' if p['qty'] else 'Aguardando'); st.write('Sinal simulado para próxima vela' if p['pending'] else 'Sem novo sinal')
+
+                p['velas_monitoradas']=p.get('velas_monitoradas',0)+len(new)
+                st.subheader('Diagnóstico da última vela fechada')
+                st.caption('Consulta: '+pd.Timestamp.now(tz='America/Sao_Paulo').strftime('%d/%m %H:%M:%S')+' • horário de Brasília')
+                st.caption('Vela fechada: '+pd.to_datetime(r.End,unit='ms',utc=True).tz_convert('America/Sao_Paulo').strftime('%d/%m %H:%M:%S'))
+                st.metric('Velas novas processadas nesta sessão',p['velas_monitoradas'])
+                st.caption(f'{len(d)} velas disponíveis para cálculo dos indicadores')
+                st.dataframe(pd.DataFrame({'Indicador':['Preço USDT','EMA 9','EMA 21','RSI','MACD','Linha de sinal','ADX','Volume relativo','VWAP móvel 60 velas','ATR'],'Valor':[r.Close,r.e9,r.e21,r.rsi,r.macd,r.signal,r.adx,r.vol,r.vwap,r.atr]}),hide_index=True)
+                prev=d.iloc[-2]; trend=r.e9>r.e21
+                checks={'ADX >= 20':r.adx>=20,'ATR positivo':r.atr_pct>0}
+                name=cfg['name']
+                if name=='EMA': checks.update({'Cruzamento EMA de alta':trend and prev.e9<=prev.e21})
+                elif name=='EMA + RSI': checks.update({'EMA 9 acima da 21':trend,'RSI 50 a 65':50<=r.rsi<=65})
+                elif name=='MACD + RSI': checks.update({'Cruzamento MACD de alta':r.macd>r.signal and prev.macd<=prev.signal,'RSI 50 a 70':50<=r.rsi<=70})
+                elif name=='Rompimento + Volume': checks.update({'Preço acima da resistência':r.Close>r.res,'Volume >= 1,5x':r.vol>=1.5})
+                elif name=='VWAP + EMA': checks.update({'EMA 9 acima da 21':trend,'Preço acima do VWAP':r.Close>r.vwap})
+                elif name=='Multitemporal': checks.update({'EMA 9 acima da 21':trend,'Tendência superior de alta':r.higher9>r.higher21,'RSI 50 a 70':50<=r.rsi<=70})
+                else:
+                    valid=cfg['model'] is not None and bool(d[FEATURES].iloc[-1].notna().all())
+                    checks['Modelo e dados disponíveis']=valid
+                    if valid: checks['Probabilidade do modelo >= limiar']=cfg['model'].predict_proba(d[FEATURES].iloc[[-1]])[0,1]>=cfg['threshold']
+                st.write(f'Condições atendidas: {sum(bool(v) for v in checks.values())}/{len(checks)}')
+                for label,ok in checks.items(): st.write(('✅ ' if ok else '⏳ ')+label)
+                missing=[label for label,ok in checks.items() if not ok]
+                if p['qty']: st.info('Posição simulada aberta; aguardando saída.')
+                elif p['pending']: st.info('Sinal experimental pendente para próxima vela.')
+                elif missing: st.info('Aguardando: '+', '.join(missing))
+                else: st.info('Condições presentes, mas sem novo evento de entrada nesta vela.')
             except Exception as e: st.error(str(e))
         paper()
 else:
