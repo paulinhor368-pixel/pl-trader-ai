@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 st.set_page_config(page_title='PL Trader AI 8.0 PRO',page_icon='📡',layout='wide')
 BASE='https://data-api.binance.vision/api/v3'
-SEC={'1m':60,'5m':300,'15m':900,'30m':1800,'1h':3600}
+SEC={'1m':60,'3m':180,'5m':300,'15m':900,'30m':1800,'1h':3600}
 FEATURES=['rsi','adx','atr_pct','vol','macd_pct','ema_gap','bb','vwap_gap','ret']
 NAMES=['EMA','EMA + RSI','MACD + RSI','Rompimento + Volume','VWAP + EMA','Multitemporal','IA Random Forest','IA Gradient Boosting']
 EXCLUDE=set('USDC FDUSD TUSD DAI USDP USD1 RLUSD USDE BUSD PYUSD EUR EURI USDS USDG BFUSD U RWUSD USDD USDJ USDQ USDT USDF USDTB AEUR EURC XAUT PAXG WBTC WETH'.split())
@@ -56,7 +56,7 @@ def load(symbol,tf,days=0):
     return d[d.Time>=now-days*86400000].reset_index(drop=True) if days else d
 
 def dataset(symbol,tf,days=0):
-    d=load(symbol,tf,days); higher={'1m':'15m','5m':'15m','15m':'1h','30m':'1h','1h':'1h'}[tf]
+    d=load(symbol,tf,days); higher={'1m':'15m','3m':'15m','5m':'15m','15m':'1h','30m':'1h','1h':'1h'}[tf]
     h=load(symbol,higher,days+2 if days else 0)
     if tf=='1h':
         # Tendência de quatro horas usando apenas blocos completos.
@@ -116,7 +116,7 @@ for k,v in [('approved',{}),('paper',{}),('events',[])]:
 page=st.radio('Menu',['Radar','Gráfico','Backtest Pro','Paper Trading','Histórico'],horizontal=True)
 if page=='Backtest Pro':
     symbols=st.multiselect('Pares Binance',['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT','ADAUSDT','LINKUSDT','DOGEUSDT'],default=['BTCUSDT'])
-    tfs=st.multiselect('Intervalos',['5m','15m','30m','1h'],default=['15m'])
+    tfs=st.multiselect('Intervalos',list(SEC),default=['15m'])
     days=st.selectbox('Dias',[30,60,90,180],index=2)
     capital=st.number_input('Capital fictício',10.,100000.,100.)
     exposure=st.slider('Exposição %',5,100,10)/100
@@ -211,7 +211,7 @@ elif page=='Paper Trading':
     if livre:
         st.warning('Estratégia NÃO VALIDADA. Somente dinheiro fictício; não use os sinais como recomendação de compra.')
         symbol=st.selectbox('Moeda de treinamento',['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT','ADAUSDT','LINKUSDT','DOGEUSDT'])
-        tf=st.selectbox('Intervalo de treinamento',['5m','15m','30m','1h'],index=2)
+        tf=st.selectbox('Intervalo de treinamento',list(SEC),index=4)
         name=st.selectbox('Estratégia experimental',NAMES[:6])
         key=(symbol,tf)
         cfg={'name':name,'model':None,'fee':.001,'slip':.0005,'sm':2.,'tm':3.,'exposure':.1,'capital':100.,'threshold':.5}
