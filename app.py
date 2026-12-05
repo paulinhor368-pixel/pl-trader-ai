@@ -5,7 +5,6 @@ import requests
 import time
 import plotly.graph_objects as go
 from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
-from concurrent.futures import ThreadPoolExecutor
 
 st.set_page_config(page_title='PL Trader AI 8.0 PRO',page_icon='📡',layout='wide')
 BASE='https://data-api.binance.vision/api/v3'
@@ -14,7 +13,7 @@ FEATURES=['rsi','adx','atr_pct','vol','macd_pct','ema_gap','bb','vwap_gap','ret'
 NAMES=['EMA','EMA + RSI','MACD + RSI','Rompimento + Volume','VWAP + EMA','Multitemporal','IA Random Forest','IA Gradient Boosting']
 EXCLUDE=set('USDC FDUSD TUSD DAI USDP USD1 RLUSD USDE BUSD PYUSD EUR EURI USDS USDG BFUSD U RWUSD USDD USDJ USDQ USDT USDF USDTB AEUR EURC XAUT PAXG WBTC WETH'.split())
 def api(path,**params):
-    r=requests.get(BASE+path,params=params,timeout=20)
+    r=requests.get(BASE+path,params=params,timeout=(5,10))
     r.raise_for_status()
     return r.json()
 @st.cache_data(ttl=300)
@@ -38,10 +37,11 @@ def indicators(d):
     return d.replace([np.inf,-np.inf],np.nan)
 @st.cache_data(ttl=60,max_entries=100)
 def load(symbol,tf,days=0):
-    now=int(time.time()*1000); step=SEC[tf]*1000; raw=[]
+    now=int(time.time()*1000); step=SEC[tf]*1000; raw=[]; deadline=time.monotonic()+90
     start=now-days*86400000-250*step if days else now-250*step
     cursor=start
     while cursor<now:
+        if time.monotonic()>deadline: raise TimeoutError('Consulta excedeu 90 segundos; reduza o período.')
         batch=api('/klines',symbol=symbol,interval=tf,startTime=cursor,endTime=now,limit=1000)
         if not batch: break
         raw.extend(batch); cursor=int(batch[-1][0])+step
@@ -51,7 +51,7 @@ def load(symbol,tf,days=0):
     for col in ['Open','High','Low','Close','Volume','Quote']: d[col]=pd.to_numeric(d[col])
     d=d[d.End<now].drop_duplicates('Time').sort_values('Time').reset_index(drop=True)
     if len(d)<100 or (d.Time.diff().dropna()!=step).any(): raise ValueError('Histórico insuficiente ou com lacunas')
-    if days and (d.Time.iloc[0]>now-days*86400000 or now-d.End.iloc[-1]>2*step): raise ValueError('Período incompleto')
+    if days and (d.Time.iloc[0]>now-days*86400000+step or now-d.End.iloc[-1]>2*step): raise ValueError('Período incompleto')
     d=indicators(d)
     return d[d.Time>=now-days*86400000].reset_index(drop=True) if days else d
 
@@ -85,7 +85,7 @@ def fit(d,fee,slip,name):
     future=d.Close.shift(-5)*(1-fee)*(1-slip)/(d.Open.shift(-1)*(1+slip)/(1-fee))-1
     ok=d[FEATURES].notna().all(axis=1)&future.notna(); y=(future[ok]>0).astype(int)
     if len(y)<200 or y.nunique()<2: return None
-    model=RandomForestClassifier(n_estimators=80,max_depth=5,min_samples_leaf=30,random_state=42,n_jobs=1) if name=="IA Random Forest" else HistGradientBoostingClassifier(max_iter=80,max_leaf_nodes=15,random_state=42)
+    model=RandomForestClassifier(n_estimators=40,max_depth=5,min_samples_leaf=30,random_state=42,n_jobs=1) if name=="IA Random Forest" else HistGradientBoostingClassifier(max_iter=40,max_leaf_nodes=15,random_state=42)
     return model.fit(d.loc[ok,FEATURES],y)
 
 def simulate(d,s,capital,fee,slip,exposure,stop_mult,target_mult):
@@ -117,7 +117,8 @@ page=st.radio('Menu',['Radar','Gráfico','Backtest Pro','Paper Trading','Histór
 if page=='Backtest Pro':
     symbols=st.multiselect('Pares Binance',['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT','ADAUSDT','LINKUSDT','DOGEUSDT'],default=['BTCUSDT'])
     tfs=st.multiselect('Intervalos',list(SEC),default=['15m'])
-    days=st.selectbox('Dias',[30,60,90,180],index=2)
+    days=st.selectbox('Dias',[1,3,7,15,30,60,90,180],index=2)
+    st.caption('Para diagnóstico rápido: BTCUSDT, 1m, 1 dia. Testes curtos não validam estratégias.')
     capital=st.number_input('Capital fictício',10.,100000.,100.)
     exposure=st.slider('Exposição %',5,100,10)/100
     fee=st.number_input('Taxa por lado %',0.,5.,.1)/100
@@ -127,18 +128,21 @@ if page=='Backtest Pro':
     st.caption('Quatro janelas posteriores ao treino expansivo. Todas as estratégias são avaliadas, mesmo quando nenhuma é elegível. Aprovação exige quatro seleções consistentes e positivas. Não reutilize estas janelas para ajustar parâmetros.')
     if st.button('Executar walk-forward'):
         if not symbols or not tfs: st.warning('Selecione moedas e intervalos.')
+        elif sum(days*86400//SEC[t] for t in tfs)*len(symbols)>50000: st.error('Limite de 50 mil velas por execução. Reduza dias, moedas ou intervalos.')
         else:
-            rows=[]; diagnostics=[]; errors=[]; curves={}; progress=st.progress(0)
+            rows=[]; diagnostics=[]; errors=[]; curves={}; progress=st.progress(0); status=st.empty()
             combos=[(s,t) for s in symbols for t in tfs]
             for k,(symbol,tf) in enumerate(combos):
                 key=(symbol,tf)
                 st.session_state.approved.pop(key,None); st.session_state.paper.pop(key,None)
                 try:
-                    d=dataset(symbol,tf,days); n=len(d); bounds=[int(n*x) for x in [.4,.55,.7,.85,1]]; selected=[]
+                    status.info(f'Carregando {symbol} {tf} — {days} dias'); d=dataset(symbol,tf,days); n=len(d); bounds=[int(n*x) for x in [.4,.55,.7,.85,1]]; selected=[]
                     for j in range(4):
                         train=d.iloc[:bounds[j]].reset_index(drop=True); test=d.iloc[bounds[j]:bounds[j+1]].reset_index(drop=True)
                         candidates=[]; validation={}; models={}
-                        for name in NAMES:
+                        for ni,name in enumerate(NAMES):
+                            status.info(f'{symbol} {tf} — etapa {j+1}/4 — {name}')
+                            progress.progress((k+(j+ni/len(NAMES))/4)/len(combos))
                             model=fit(train,fee,slip,name) if name.startswith('IA ') else None
                             models[name]=model
                             for sample,part in [('Treino',train),('Validação',test)]:
@@ -161,7 +165,7 @@ if page=='Backtest Pro':
                         name=selected[-1][0]; st.session_state.approved[key]={'name':name,'model':selected[-1][2],'fee':fee,'slip':slip,'sm':sm,'tm':tm,'exposure':exposure,'capital':capital,'threshold':threshold,'end':int(d.End.iloc[-1])}
                 except Exception as e: errors.append(f'{symbol} {tf}: {e}')
                 progress.progress((k+1)/len(combos))
-            st.session_state.results=pd.DataFrame(rows); st.session_state.diag=pd.DataFrame(diagnostics); st.session_state.errors=errors; st.session_state.curves=curves
+            status.success('Processamento concluído; confira os resultados e eventuais erros.'); st.session_state.results=pd.DataFrame(rows); st.session_state.diag=pd.DataFrame(diagnostics); st.session_state.errors=errors; st.session_state.curves=curves
     if 'results' in st.session_state:
         for error in st.session_state.errors: st.error(error)
         st.info(f'{len(st.session_state.approved)} combinações aprovadas nesta sessão')
@@ -188,7 +192,7 @@ elif page=='Radar':
                     r=load(s,'1m').iloc[-1]; fresh=time.time()*1000-r.End<120000
                     return {'Moeda':s,'Preço':r.Close,'RSI':r.rsi,'ADX':r.adx,'ATR %':r.atr_pct*100,'Volume x':r.vol,'Evento':('Rompimento' if r.Close>r.res else 'Observação') if fresh else 'Atrasado','Operacional':'Consultar Paper Trading' if (s,'1m') in approved and fresh else 'Bloqueado','Motivo':'Dados atrasados' if not fresh else ('Sem aprovação em 1m' if (s,'1m') not in approved else 'Aprovado em 1m')}
                 except Exception: return {'Moeda':s,'Evento':'Indisponível','Operacional':'Bloqueado','Motivo':'Falha ao consultar dados'}
-            with ThreadPoolExecutor(max_workers=4) as pool: rows=list(pool.map(worker,universe()[:count]))
+            rows=[worker(s) for s in universe()[:count]]
             st.caption('Radar 1m • consulta: '+pd.Timestamp.now(tz='America/Sao_Paulo').strftime('%H:%M:%S'))
             st.dataframe(pd.DataFrame(rows),hide_index=True)
         except Exception as e: st.error(str(e))
@@ -199,7 +203,7 @@ elif page=='Gráfico':
         st.metric('Preço USDT',r.Close); st.write({'RSI':round(r.rsi,2),'ADX':round(r.adx,2),'ATR':r.atr,'Volume relativo':r.vol})
         fig=go.Figure(go.Candlestick(x=pd.to_datetime(d.Time,unit='ms',utc=True),open=d.Open,high=d.High,low=d.Low,close=d.Close))
         for col in ['e9','e21','vwap','upper','lower']: fig.add_scatter(x=pd.to_datetime(d.Time,unit='ms',utc=True),y=d[col],name=col)
-        fig.update_layout(xaxis_rangeslider_visible=False); st.plotly_chart(fig,use_container_width=True)
+        fig.update_layout(xaxis_rangeslider_visible=False); st.plotly_chart(fig,width='stretch')
     except Exception as e: st.error(str(e))
 elif page=='Paper Trading':
     st.caption('Simulação por velas fechadas. Sem execução real. Mantenha esta aba aberta.')
