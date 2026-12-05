@@ -110,11 +110,84 @@ def simulate(d,s,capital,fee,slip,exposure,stop_mult,target_mult):
     a=np.array(curve); wins=sum(x>0 for x in trades); losses=-sum(x for x in trades if x<0); gains=sum(x for x in trades if x>0)
     return {'Retorno %':(cash/capital-1)*100,'Operações':len(trades),'Acerto %':100*wins/len(trades) if trades else 0,'Drawdown %':100*np.min(a/np.maximum.accumulate(a)-1),'PF':gains/losses if losses else (float('inf') if gains else 0),'Custos USDT':costs,'Saldo':cash},curve
 
-st.title('📡 PL Trader AI 8.0 PRO'); st.caption('Binance Spot • laboratório experimental • nenhuma ordem real')
+# Futures: somente dados públicos; independente da validação Spot.
+FBASE='https://fapi.binance.com'
+def fapi(path, **params):
+    r=requests.get(FBASE+path,params=params,timeout=12)
+    r.raise_for_status(); return r.json()
+@st.cache_data(ttl=300)
+def funiverse():
+    allowed={s['symbol'] for s in fapi('/fapi/v1/exchangeInfo')['symbols'] if s['status']=='TRADING' and s['contractType']=='PERPETUAL' and s['quoteAsset']=='USDT'}
+    return [x['symbol'] for x in sorted(fapi('/fapi/v1/ticker/24hr'),key=lambda x:float(x['quoteVolume']),reverse=True) if x['symbol'] in allowed][:50]
+@st.cache_data(ttl=20,max_entries=200)
+def fload(symbol,tf):
+    raw=fapi('/fapi/v1/klines',symbol=symbol,interval=tf,limit=250)
+    d=pd.DataFrame(raw,columns=['Time','Open','High','Low','Close','Volume','End','Quote','Trades','Buy','BuyQuote','Ignore'])
+    for c in ['Open','High','Low','Close','Volume','Quote','Buy']: d[c]=pd.to_numeric(d[c])
+    d=d[d.End<int(time.time()*1000)].sort_values('Time').reset_index(drop=True)
+    if len(d)<100 or (d.Time.diff().dropna()!=SEC[tf]*1000).any(): raise ValueError('Velas insuficientes ou com lacunas')
+    return indicators(d)
+def fscan(symbol,tf):
+    d=fload(symbol,tf); r=d.iloc[-1]; p=d.iloc[-2]
+    if not np.isfinite([r.rsi,r.adx,r.atr,r.vol,r.macd,r.signal,r.e9,r.e21]).all(): raise ValueError('Indicadores indisponíveis')
+    fresh=0<=time.time()*1000-r.End<=SEC[tf]*1000+30000
+    long=[r.e9>r.e21,r.macd>r.signal,50<r.rsi<70,r.adx>=20,r.vol>=1]
+    short=[r.e9<r.e21,r.macd<r.signal,30<r.rsi<50,r.adx>=20,r.vol>=1]
+    event='LONG' if all(long) else 'SHORT' if all(short) else 'Aguardar'
+    if not fresh: event='Dados atrasados'
+    return {'Moeda':symbol,'Preço':r.Close,'Tendência':'Alta' if r.e9>r.e21 else 'Baixa' if r.e9<r.e21 else 'Neutra','LONG critérios':sum(long),'SHORT critérios':sum(short),'Evento':event,'RSI':round(r.rsi,2),'ADX':round(r.adx,2),'Volume x':round(r.vol,2),'ATR %':round(r.atr_pct*100,3),'Compra agressora %':round(100*r.Buy/r.Volume,2) if r.Volume else None,'Vela':int(r.End)},d,long,short
+
+def futures_page():
+    st.subheader('Binance Futures USDT-M — radar experimental')
+    st.warning('Sinais técnicos NÃO VALIDADOS em futuros. Nenhuma ordem é enviada. Pontuação não é probabilidade de lucro.')
+    try: symbols=funiverse()
+    except Exception as e: st.error(f'API Futures indisponível: {e}. Nenhum sinal gerado.'); return
+    if not symbols: st.error('Nenhum contrato disponível'); return
+    tf=st.selectbox('Intervalo Futures',list(SEC),index=1)
+    count=st.selectbox('Contratos no radar',[5,10,20,50],index=1)
+    symbol=st.selectbox('Detalhes do contrato',symbols)
+    auto=st.toggle('Atualizar Futures a cada 30 segundos',value=True)
+    if 'f_events' not in st.session_state: st.session_state.f_events={}
+    @st.fragment(run_every='30s' if auto else None)
+    def panel():
+        st.button('Consultar Futures agora')
+        rows=[]; details={}
+        for s in dict.fromkeys([symbol]+symbols[:count]):
+            try:
+                result=fscan(s,tf); row=result[0]; rows.append(row); details[s]=result
+                if row['Evento'] in ('LONG','SHORT'):
+                    key=(s,tf,row['Vela'],row['Evento']); st.session_state.f_events.setdefault(key,{**row,'Intervalo':tf})
+            except Exception as e: rows.append({'Moeda':s,'Evento':'Indisponível','Erro':str(e)})
+        st.caption('Consulta '+pd.Timestamp.now(tz='America/Sao_Paulo').strftime('%H:%M:%S'))
+        table=pd.DataFrame(rows); st.dataframe(table.drop(columns=['Vela'],errors='ignore'),hide_index=True)
+        for row in rows:
+            if row['Evento'] in ('LONG','SHORT'): st.info(f"{row['Moeda']} | {row['Evento']} experimental | {tf}")
+        if symbol in details:
+            row,d,l,s=details[symbol]; r=d.iloc[-1]
+            st.metric('Último fechamento USDT',f'{r.Close:.8g}')
+            st.write('Estado:',row['Evento'],'| Tendência:',row['Tendência'])
+            st.caption('Fechamento: '+str(pd.to_datetime(r.End,unit='ms',utc=True).tz_convert('America/Sao_Paulo')))
+            st.dataframe(pd.DataFrame({'Critério':['EMA 9/21','MACD','RSI','ADX ≥ 20','Volume ≥ média'],'LONG':l,'SHORT':s}),hide_index=True)
+            st.caption('Critérios simultâneos; sem cruzamento obrigatório. Não representam probabilidade.')
+            if row['Evento'] in ('LONG','SHORT'):
+                direction=1 if row['Evento']=='LONG' else -1
+                st.write('Referência hipotética (fechamento):',r.Close,'| Stop simulado:',r.Close-direction*2*r.atr,'| Alvo simulado:',r.Close+direction*3*r.atr)
+            fig=go.Figure(go.Candlestick(x=pd.to_datetime(d.Time,unit='ms',utc=True),open=d.Open,high=d.High,low=d.Low,close=d.Close))
+            for c in ['e9','e21']: fig.add_scatter(x=pd.to_datetime(d.Time,unit='ms',utc=True),y=d[c],name=c)
+            fig.update_layout(xaxis_rangeslider_visible=False,height=400); st.plotly_chart(fig,use_container_width=True)
+        hist=pd.DataFrame(list(st.session_state.f_events.values()))
+        st.subheader('Histórico de alertas Futures'); st.dataframe(hist,hide_index=True)
+        st.download_button('Baixar alertas Futures',hist.to_csv(index=False),'futures_alertas.csv')
+        st.caption('Alertas visuais, por vela fechada, apenas durante a sessão aberta. Sem garantia de entrega. Funding, liquidação e execução real não simulados.')
+    panel()
+
+st.title('📡 PL Trader AI 8.0 PRO'); st.caption('Binance Spot e Futures • laboratório experimental • nenhuma ordem real')
 for k,v in [('approved',{}),('paper',{}),('events',[])]:
     if k not in st.session_state: st.session_state[k]=v
-page=st.radio('Menu',['Radar','Gráfico','Backtest Pro','Paper Trading','Histórico'],horizontal=True)
-if page=='Backtest Pro':
+page=st.radio('Menu',['Futures','Radar','Gráfico','Backtest Pro','Paper Trading','Histórico'],horizontal=True)
+if page=='Futures':
+    futures_page()
+elif page=='Backtest Pro':
     symbols=st.multiselect('Pares Binance',['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT','ADAUSDT','LINKUSDT','DOGEUSDT'],default=['BTCUSDT'])
     tfs=st.multiselect('Intervalos',list(SEC),default=['15m'])
     days=st.selectbox('Dias',[30,60,90,180],index=2)
