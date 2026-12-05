@@ -4,14 +4,14 @@ import numpy as np
 import requests
 import time
 import plotly.graph_objects as go
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import RandomForestClassifier, HistGradientBoostingClassifier
 from concurrent.futures import ThreadPoolExecutor
 
-st.set_page_config(page_title='PL Trader AI 7.0',page_icon='📡',layout='wide')
+st.set_page_config(page_title='PL Trader AI 8.0 PRO',page_icon='📡',layout='wide')
 BASE='https://data-api.binance.vision/api/v3'
-SEC={'1m':60,'5m':300,'15m':900,'1h':3600}
+SEC={'1m':60,'5m':300,'15m':900,'30m':1800,'1h':3600}
 FEATURES=['rsi','adx','atr_pct','vol','macd_pct','ema_gap','bb','vwap_gap','ret']
-NAMES=['EMA','EMA + RSI','MACD + RSI','Rompimento + Volume','VWAP + EMA','Multitemporal','IA Random Forest']
+NAMES=['EMA','EMA + RSI','MACD + RSI','Rompimento + Volume','VWAP + EMA','Multitemporal','IA Random Forest','IA Gradient Boosting']
 EXCLUDE=set('USDC FDUSD TUSD DAI USDP USD1 RLUSD USDE BUSD PYUSD EUR EURI USDS USDG BFUSD U RWUSD USDD USDJ USDQ USDT USDF USDTB AEUR EURC XAUT PAXG WBTC WETH'.split())
 def api(path,**params):
     r=requests.get(BASE+path,params=params,timeout=20)
@@ -56,7 +56,7 @@ def load(symbol,tf,days=0):
     return d[d.Time>=now-days*86400000].reset_index(drop=True) if days else d
 
 def dataset(symbol,tf,days=0):
-    d=load(symbol,tf,days); higher={'1m':'15m','5m':'15m','15m':'1h','1h':'1h'}[tf]
+    d=load(symbol,tf,days); higher={'1m':'15m','5m':'15m','15m':'1h','30m':'1h','1h':'1h'}[tf]
     h=load(symbol,higher,days+2 if days else 0)
     if tf=='1h':
         # Tendência de quatro horas usando apenas blocos completos.
@@ -66,7 +66,7 @@ def dataset(symbol,tf,days=0):
     h=h[['End','e9','e21']].rename(columns={'e9':'higher9','e21':'higher21'})
     return pd.merge_asof(d,h,on='End',direction='backward')
 
-def signals(d,name,model=None):
+def signals(d,name,model=None,threshold=.5):
     trend=(d.adx>=20)&(d.e9>d.e21); cross=(d.e9>d.e21)&(d.e9.shift()<=d.e21.shift())
     if name=='EMA': s=cross
     elif name=='EMA + RSI': s=trend&(d.rsi.between(50,65))
@@ -76,16 +76,16 @@ def signals(d,name,model=None):
     elif name=='Multitemporal': s=trend&(d.higher9>d.higher21)&d.rsi.between(50,70)
     else:
         s=pd.Series(False,index=d.index); valid=d[FEATURES].notna().all(axis=1)
-        if model is not None and valid.any(): s.loc[valid]=model.predict_proba(d.loc[valid,FEATURES])[:,1]>=.60
+        if model is not None and valid.any(): s.loc[valid]=model.predict_proba(d.loc[valid,FEATURES])[:,1]>=threshold
     s=s.fillna(False)&(d.adx>=20)&(d.atr_pct>0)
     return (s&~s.shift(fill_value=False)).to_numpy()
 
-def fit(d,fee,slip):
+def fit(d,fee,slip,name):
     # Rótulo: retorno líquido da abertura seguinte até fechamento cinco velas depois.
     future=d.Close.shift(-5)*(1-fee)*(1-slip)/(d.Open.shift(-1)*(1+slip)/(1-fee))-1
     ok=d[FEATURES].notna().all(axis=1)&future.notna(); y=(future[ok]>0).astype(int)
     if len(y)<200 or y.nunique()<2: return None
-    model=RandomForestClassifier(n_estimators=80,max_depth=5,min_samples_leaf=30,random_state=42,n_jobs=1)
+    model=RandomForestClassifier(n_estimators=80,max_depth=5,min_samples_leaf=30,random_state=42,n_jobs=1) if name=="IA Random Forest" else HistGradientBoostingClassifier(max_iter=80,max_leaf_nodes=15,random_state=42)
     return model.fit(d.loc[ok,FEATURES],y)
 
 def simulate(d,s,capital,fee,slip,exposure,stop_mult,target_mult):
@@ -110,39 +110,71 @@ def simulate(d,s,capital,fee,slip,exposure,stop_mult,target_mult):
     a=np.array(curve); wins=sum(x>0 for x in trades); losses=-sum(x for x in trades if x<0); gains=sum(x for x in trades if x>0)
     return {'Retorno %':(cash/capital-1)*100,'Operações':len(trades),'Acerto %':100*wins/len(trades) if trades else 0,'Drawdown %':100*np.min(a/np.maximum.accumulate(a)-1),'PF':gains/losses if losses else (float('inf') if gains else 0),'Custos USDT':costs,'Saldo':cash},curve
 
-st.title('📡 PL Trader AI 7.0'); st.caption('Binance Spot • laboratório experimental • nenhuma ordem real')
+st.title('📡 PL Trader AI 8.0 PRO'); st.caption('Binance Spot • laboratório experimental • nenhuma ordem real')
 for k,v in [('approved',{}),('paper',{}),('events',[])]:
     if k not in st.session_state: st.session_state[k]=v
 page=st.radio('Menu',['Radar','Gráfico','Backtest Pro','Paper Trading','Histórico'],horizontal=True)
 if page=='Backtest Pro':
-    symbol=st.text_input('Par Binance','BTCUSDT').upper().strip(); tf=st.selectbox('Intervalo',list(SEC),index=1); days=st.selectbox('Dias',[30,60,90],index=2)
-    capital=st.number_input('Capital fictício',10.,100000.,100.); exposure=st.slider('Exposição %',5,100,10)/100
-    fee=st.number_input('Taxa por lado %',0.,5.,.1)/100; slip=st.number_input('Slippage por lado %',0.,5.,.05)/100
+    symbols=st.multiselect('Pares Binance',['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT','ADAUSDT','LINKUSDT','DOGEUSDT'],default=['BTCUSDT'])
+    tfs=st.multiselect('Intervalos',['5m','15m','30m','1h'],default=['15m'])
+    days=st.selectbox('Dias',[30,60,90,180],index=2)
+    capital=st.number_input('Capital fictício',10.,100000.,100.)
+    exposure=st.slider('Exposição %',5,100,10)/100
+    fee=st.number_input('Taxa por lado %',0.,5.,.1)/100
+    slip=st.number_input('Slippage por lado %',0.,5.,.05)/100
     sm=st.number_input('Stop ATR',.5,10.,2.); tm=st.number_input('Alvo ATR',.5,20.,3.)
+    threshold=st.slider('Limiar experimental IA',.30,.90,.50,.05)
+    st.caption('Quatro janelas posteriores ao treino expansivo. Todas as estratégias são avaliadas, mesmo quando nenhuma é elegível. Aprovação exige quatro seleções consistentes e positivas. Não reutilize estas janelas para ajustar parâmetros.')
     if st.button('Executar walk-forward'):
-        st.session_state.approved.pop((symbol,tf),None)
-        try:
-            with st.spinner('Baixando histórico e validando estratégias...'):
-                d=dataset(symbol,tf,days); n=len(d); bounds=[int(n*x) for x in [.4,.55,.7,.85,1]]; rows=[]; curves=[]; selected=[]
-                for j in range(4):
-                    train=d.iloc[:bounds[j]].reset_index(drop=True); test=d.iloc[bounds[j]:bounds[j+1]].reset_index(drop=True); model=fit(train,fee,slip); candidates=[]
-                    for name in NAMES:
-                        if name==NAMES[-1] and model is None: continue
-                        r,_=simulate(train,signals(train,name,model),capital,fee,slip,exposure,sm,tm); candidates.append((name,r)); rows.append({'Etapa':j+1,'Amostra':'Treino','Estratégia':name,**r})
-                    eligible=[(name,r) for name,r in candidates if r['Operações']>=20 and r['Retorno %']>0 and r['PF']>1]
-                    if not eligible: selected.append(None); continue
-                    name=max(eligible,key=lambda x:x[1]['Retorno %'])[0]; r,curve=simulate(test,signals(test,name,model),capital,fee,slip,exposure,sm,tm); rows.append({'Etapa':j+1,'Amostra':'Validação','Estratégia':name,**r}); curves.append(curve); selected.append((name,r,model))
-                st.session_state.results=pd.DataFrame(rows); st.session_state.curves=curves
-                # Aprovação conservadora: mesma estratégia selecionada e positiva em todas as quatro janelas.
-                passed=all(x is not None and x[1]['Retorno %']>0 and x[1]['Operações']>=10 and x[1]['PF']>1 for x in selected) and len({x[0] for x in selected if x})==1
-                if passed:
-                    name=selected[-1][0]; st.session_state.approved[(symbol,tf)]={'name':name,'model':selected[-1][2],'fee':fee,'slip':slip,'sm':sm,'tm':tm,'exposure':exposure,'capital':capital,'end':int(d.End.iloc[-1])}
-                st.session_state.verdict='Aprovada para simulação' if passed else 'Nenhuma estratégia aprovada'
-        except Exception as e: st.error(str(e))
+        if not symbols or not tfs: st.warning('Selecione moedas e intervalos.')
+        else:
+            rows=[]; diagnostics=[]; errors=[]; curves={}; progress=st.progress(0)
+            combos=[(s,t) for s in symbols for t in tfs]
+            for k,(symbol,tf) in enumerate(combos):
+                key=(symbol,tf)
+                st.session_state.approved.pop(key,None); st.session_state.paper.pop(key,None)
+                try:
+                    d=dataset(symbol,tf,days); n=len(d); bounds=[int(n*x) for x in [.4,.55,.7,.85,1]]; selected=[]
+                    for j in range(4):
+                        train=d.iloc[:bounds[j]].reset_index(drop=True); test=d.iloc[bounds[j]:bounds[j+1]].reset_index(drop=True)
+                        candidates=[]; validation={}; models={}
+                        for name in NAMES:
+                            model=fit(train,fee,slip,name) if name.startswith('IA ') else None
+                            models[name]=model
+                            for sample,part in [('Treino',train),('Validação',test)]:
+                                sig=signals(part,name,model,threshold)
+                                r,curve=simulate(part,sig,capital,fee,slip,exposure,sm,tm)
+                                gross,_=simulate(part,sig,capital,0.,0.,exposure,sm,tm)
+                                bh=(part.Close.iloc[-1]*(1-slip)*(1-fee)**2/(part.Open.iloc[0]*(1+slip))-1)*100
+                                rows.append({'Moeda':symbol,'Intervalo':tf,'Etapa':j+1,'Amostra':sample,'Estratégia':name,'Início UTC':pd.to_datetime(part.Time.iloc[0],unit='ms',utc=True),'Fim UTC':pd.to_datetime(part.End.iloc[-1],unit='ms',utc=True),**r,'Sem custos %':gross['Retorno %'],'Buy and Hold %':bh,'Sinais':int(sig.sum())})
+                                if sample=='Treino': candidates.append((name,r))
+                                else: validation[name]=r; curves[(symbol,tf,j+1,name)]=curve
+                                if name.startswith('IA '):
+                                    valid=part[FEATURES].notna().all(axis=1)
+                                    prob=model.predict_proba(part.loc[valid,FEATURES])[:,1] if model is not None and valid.any() else np.array([])
+                                    diagnostics.append({'Moeda':symbol,'Intervalo':tf,'Etapa':j+1,'Amostra':sample,'Modelo':name,'Modelo treinado':model is not None,'Linhas válidas':int(valid.sum()),'Prob média':float(prob.mean()) if len(prob) else None,'Prob máxima':float(prob.max()) if len(prob) else None,'Acima limiar':int((prob>=threshold).sum()),'Sinais após filtros':int(sig.sum())})
+                        eligible=[(name,r) for name,r in candidates if r['Operações']>=20 and r['Retorno %']>0 and r['PF']>1]
+                        name=max(eligible,key=lambda x:x[1]['Retorno %'])[0] if eligible else None
+                        selected.append((name,validation[name],models[name]) if name else None)
+                    passed=all(x is not None and x[1]['Retorno %']>0 and x[1]['Operações']>=10 and x[1]['PF']>1 for x in selected) and len({x[0] for x in selected if x})==1
+                    if passed:
+                        name=selected[-1][0]; st.session_state.approved[key]={'name':name,'model':selected[-1][2],'fee':fee,'slip':slip,'sm':sm,'tm':tm,'exposure':exposure,'capital':capital,'threshold':threshold,'end':int(d.End.iloc[-1])}
+                except Exception as e: errors.append(f'{symbol} {tf}: {e}')
+                progress.progress((k+1)/len(combos))
+            st.session_state.results=pd.DataFrame(rows); st.session_state.diag=pd.DataFrame(diagnostics); st.session_state.errors=errors; st.session_state.curves=curves
     if 'results' in st.session_state:
-        st.info(st.session_state.verdict); st.dataframe(st.session_state.results,hide_index=True); st.download_button('Baixar CSV',st.session_state.results.to_csv(index=False),'backtest.csv')
-        for i,c in enumerate(st.session_state.curves): st.caption(f'Janela validada {i+1}'); st.line_chart(c)
-    st.caption('Treino expansivo e quatro janelas posteriores. Custos incluem slippage. Não reutilize a validação para ajustar parâmetros.')
+        for error in st.session_state.errors: st.error(error)
+        st.info(f'{len(st.session_state.approved)} combinações aprovadas nesta sessão')
+        result=st.session_state.results
+        if not result.empty:
+            st.subheader('Relatório completo'); st.dataframe(result,hide_index=True)
+            st.download_button('Baixar CSV',result.to_csv(index=False),'backtest_v8.csv')
+            st.subheader('Diagnóstico IA'); st.dataframe(st.session_state.diag,hide_index=True)
+            st.download_button('Baixar diagnóstico',st.session_state.diag.to_csv(index=False),'diagnostico.csv')
+            st.caption('Ranking descritivo das janelas de validação; não serve para selecionar novamente uma estratégia.')
+            val=result[result.Amostra=='Validação']; st.dataframe(val.groupby(['Moeda','Intervalo','Estratégia'])['Retorno %'].mean().sort_values(ascending=False).reset_index(),hide_index=True)
+            if st.session_state.curves:
+                key=st.selectbox('Curva de validação',list(st.session_state.curves)); st.line_chart(st.session_state.curves[key])
 elif page=='Radar':
     count=st.selectbox('Moedas',[10,20,50]); auto=st.toggle('Atualizar a cada 60 segundos')
     @st.fragment(run_every='60s' if auto else None)
@@ -185,13 +217,13 @@ elif page=='Paper Trading':
                 d=dataset(*key); r=d.iloc[-1]; now=time.time()*1000
                 if now-r.End>SEC[key[1]]*1000+60000: st.warning('Dados atrasados'); return
                 p=st.session_state.paper.setdefault(key,{'cash':cfg['capital'],'qty':0.,'last':int(r.End),'pending':False,'stop':0.,'target':0.})
-                s=signals(d,cfg['name'],cfg['model']); new=d.index[d.End>p['last']].tolist()
+                s=signals(d,cfg['name'],cfg['model'],cfg['threshold']); new=d.index[d.End>p['last']].tolist()
                 if new and d.End.iloc[new[0]]-p['last']!=SEC[key[1]]*1000: st.error('Lacuna no monitoramento. Simulação suspensa.'); return
                 for i in new:
                     u=d.iloc[i]; prev=d.iloc[i-1]; fee=cfg['fee']; slip=cfg['slip']
                     if not p['qty'] and p['pending']:
                         cost=p['cash']*cfg['exposure']; entry=u.Open*(1+slip); p['qty']=cost*(1-fee)/entry; p['cash']-=cost; p['stop']=entry-cfg['sm']*prev.atr; p['target']=entry+cfg['tm']*prev.atr
-                        st.session_state.events.append({'Moeda':key[0],'Vela':str(pd.to_datetime(u.Time,unit='ms',utc=True)),'Evento':'Compra simulada','Preço':entry})
+                        st.session_state.events.append({'Moeda':key[0],'Intervalo':key[1],'Estratégia':cfg['name'],'Vela':str(pd.to_datetime(u.Time,unit='ms',utc=True)),'Evento':'Compra simulada','Preço':entry,'Quantidade':p['qty'],'Saldo':p['cash']})
                     if p['qty']:
                         price=None
                         if u.Open<=p['stop']: price=u.Open
@@ -200,7 +232,7 @@ elif page=='Paper Trading':
                         elif u.High>=p['target']: price=p['target']
                         elif prev.e9<prev.e21: price=u.Close
                         if price is not None:
-                            p['cash']+=p['qty']*price*(1-slip)*(1-fee); p['qty']=0.; st.session_state.events.append({'Moeda':key[0],'Vela':str(pd.to_datetime(u.Time,unit='ms',utc=True)),'Evento':'Venda simulada','Preço':price})
+                            sold=p['qty']; p['cash']+=sold*price*(1-slip)*(1-fee); p['qty']=0.; st.session_state.events.append({'Moeda':key[0],'Vela':str(pd.to_datetime(u.Time,unit='ms',utc=True)),'Evento':'Venda simulada','Preço':price,'Quantidade':sold,'Saldo':p['cash'],'Intervalo':key[1],'Estratégia':cfg['name']})
                         else: p['stop']=max(p['stop'],u.Close-cfg['sm']*u.atr)
                     p['pending']=bool(s[i]) and not p['qty']; p['last']=int(u.End)
                 if not new and not p['qty']: p['pending']=bool(s[-1])
