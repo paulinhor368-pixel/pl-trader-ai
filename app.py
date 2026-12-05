@@ -116,7 +116,7 @@ def simulate(d,s,capital,fee,slip,exposure,stop_mult,target_mult, audit=None):
 st.title('📡 PL Trader AI 8.0 PRO'); st.caption('Binance Spot • laboratório experimental • nenhuma ordem real')
 for k,v in [('approved',{}),('paper',{}),('events',[])]:
     if k not in st.session_state: st.session_state[k]=v
-page=st.radio('Menu',['Radar','Gráfico','Backtest Pro','Paper Trading','Simulador Acelerado','Histórico'],horizontal=True)
+page=st.radio('Menu',['Radar','Gráfico','Backtest Pro','Paper Trading','Simulador Acelerado','Laboratório de Estratégias','Histórico'],horizontal=True)
 if page=='Backtest Pro':
     symbols=st.multiselect('Pares Binance',['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT','ADAUSDT','LINKUSDT','DOGEUSDT'],default=['BTCUSDT'])
     tfs=st.multiselect('Intervalos',list(SEC),default=['15m'])
@@ -285,6 +285,57 @@ elif page=='Paper Trading':
                 else: st.info('Condições presentes, mas sem novo evento de entrada nesta vela.')
             except Exception as e: st.error(str(e))
         paper()
+elif page=='Laboratório de Estratégias':
+    st.subheader('Laboratório de Estratégias')
+    st.warning('Pesquisa exploratória com dinheiro fictício. Não libera estratégias para Paper Trading aprovado. Dados recentes podem coincidir com testes anteriores.')
+    with st.form('lab_form'):
+        ls=st.multiselect('Moedas',['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT','ADAUSDT','LINKUSDT','DOGEUSDT'],default=['SOLUSDT'])
+        lt=st.multiselect('Intervalos',list(SEC),default=['5m','15m','30m'])
+        ld=st.selectbox('Período em dias',[7,15,30,60,90],index=2)
+        st.caption('100 USDT fictícios • exposição 10% • taxa 0,10% e slippage 0,05% por lado • stop 2 ATR • alvo 3 ATR • IA 0,50. Divisão cronológica 60% treino / 20% validação / 20% teste final.')
+        run=st.form_submit_button('Executar laboratório automático')
+    if run:
+        st.session_state.pop('lab_results',None)
+        if not ls or not lt: st.warning('Selecione moedas e intervalos.')
+        elif len(ls)*len(lt)>12 or sum(ld*86400//SEC[t] for t in lt)*len(ls)>30000: st.error('Limite: 12 combinações e 30 mil velas. Reduza a seleção.')
+        else:
+            rows=[]; errors=[]; combos=[(s,t) for s in ls for t in lt]; bar=st.progress(0); status=st.empty()
+            for k,(sym,tf) in enumerate(combos):
+                try:
+                    status.info(f'Carregando {sym} {tf}'); d=dataset(sym,tf,ld); n=len(d); a=int(n*.6); b=int(n*.8)
+                    train=d.iloc[:a].reset_index(drop=True); val=d.iloc[a:b].reset_index(drop=True); test=d.iloc[b:].reset_index(drop=True)
+                    candidates=[]
+                    for name in NAMES:
+                        status.info(f'{sym} {tf}: {name}')
+                        model=fit(train,.001,.0005,name) if name.startswith('IA ') else None
+                        if name.startswith('IA ') and model is None:
+                            errors.append(f'{sym} {tf} {name}: treino insuficiente'); continue
+                        metrics={}
+                        for label,part in [('Treino',train),('Validação',val)]:
+                            r,_=simulate(part,signals(part,name,model,.5),100.,.001,.0005,.1,2.,3.)
+                            metrics[label]=r
+                            rows.append({'Moeda':sym,'Intervalo':tf,'Estratégia':name,'Amostra':label,'Início UTC':pd.to_datetime(part.Time.iloc[0],unit='ms',utc=True),'Fim UTC':pd.to_datetime(part.End.iloc[-1],unit='ms',utc=True),**r})
+                        tr=metrics['Treino']; vr=metrics['Validação']
+                        if tr['Operações']>=20 and vr['Operações']>=10 and tr['Retorno %']>0 and vr['Retorno %']>0 and tr['PF']>1 and vr['PF']>1:
+                            candidates.append((vr['Retorno %'],name,model))
+                    if candidates:
+                        _,name,model=max(candidates,key=lambda x:x[0]); r,_=simulate(test,signals(test,name,model,.5),100.,.001,.0005,.1,2.,3.)
+                        rows.append({'Moeda':sym,'Intervalo':tf,'Estratégia':name,'Amostra':'Teste final','Início UTC':pd.to_datetime(test.Time.iloc[0],unit='ms',utc=True),'Fim UTC':pd.to_datetime(test.End.iloc[-1],unit='ms',utc=True),**r})
+                except Exception as e: errors.append(f'{sym} {tf}: {e}')
+                bar.progress((k+1)/len(combos))
+            status.empty(); st.session_state.lab_results=(pd.DataFrame(rows),errors)
+    if 'lab_results' in st.session_state:
+        report,errors=st.session_state.lab_results
+        for error in errors: st.warning(error)
+        if not report.empty:
+            val=report[report.Amostra=='Validação'].sort_values('Retorno %',ascending=False)
+            st.subheader('Ranking exploratório — validação'); st.dataframe(val,hide_index=True)
+            final=report[report.Amostra=='Teste final']; st.subheader('Teste final — candidatos selecionados antes do teste')
+            if final.empty: st.info('Nenhum candidato cumpriu os critérios de treino e validação.')
+            else: st.dataframe(final,hide_index=True)
+            st.caption('O teste final não é garantia de desempenho futuro nem necessariamente inédito em relação a outras execuções. Nenhuma aprovação automática é concedida.')
+            st.subheader('Relatório completo'); st.dataframe(report,hide_index=True)
+            st.download_button('Baixar laboratório CSV',report.to_csv(index=False),'laboratorio.csv')
 elif page=='Simulador Acelerado':
     st.subheader('Reprodução histórica — dinheiro fictício')
     st.warning('Teste técnico retrospectivo, não valida rentabilidade. Nenhuma ordem real.')
