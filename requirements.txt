@@ -1,3 +1,4 @@
-streamlit
-yfinance
+streamlit>=1.37
+requests
+pandas
 plotly
