@@ -2,33 +2,56 @@ import streamlit as st
 import requests
 import pandas as pd
 import plotly.graph_objects as go
+from concurrent.futures import ThreadPoolExecutor
 
 st.set_page_config(
-    page_title="PL Trader AI 2.0",
-    page_icon="📈",
+    page_title="PL Trader AI 3.0",
+    page_icon="📡",
     layout="wide"
 )
 
-st.title("📈 PL Trader AI 2.0")
-st.caption("BINANCE SPOT | SCALPING")
+st.title("📡 PL Trader AI 3.0")
+st.caption("BINANCE SPOT | RADAR INTELIGENTE")
 
 BASE = "https://data-api.binance.vision/api/v3"
 
-@st.cache_data(ttl=30)
 def api(endpoint, params=None):
     r = requests.get(
         BASE + endpoint,
         params=params,
-        timeout=10
+        timeout=15
     )
     r.raise_for_status()
     return r.json()
 
+@st.cache_data(ttl=300)
+def moedas():
+    info = api("/exchangeInfo")
+    ativos = {
+        s["symbol"] for s in info["symbols"]
+        if s["status"] == "TRADING"
+        and s["quoteAsset"] == "USDT"
+        and s["isSpotTradingAllowed"]
+    }
+
+    dados = api("/ticker/24hr")
+    lista = [
+        x for x in dados
+        if x["symbol"] in ativos
+    ]
+
+    lista.sort(
+        key=lambda x: float(x["quoteVolume"]),
+        reverse=True
+    )
+
+    return [x["symbol"] for x in lista[:20]]
+
 @st.cache_data(ttl=30)
-def analisar(moeda, tempo):
+def analisar(symbol, intervalo):
     dados = api("/klines", {
-        "symbol": moeda,
-        "interval": tempo,
+        "symbol": symbol,
+        "interval": intervalo,
         "limit": 200
     })
 
@@ -43,13 +66,18 @@ def analisar(moeda, tempo):
               "Close", "Volume"]:
         df[c] = df[c].astype(float)
 
+    agora = pd.Timestamp.now(tz="UTC")
+
+    df = df[
+        df["End"] < agora.timestamp()*1000
+    ].copy()
+
+    if len(df) < 50:
+        raise ValueError("Dados insuficientes")
+
     df["Time"] = pd.to_datetime(
         df["Time"], unit="ms", utc=True
     ).dt.tz_convert("America/Sao_Paulo")
-
-    df = df[df["End"] <
-        pd.Timestamp.now(tz="UTC").timestamp()*1000
-    ].copy()
 
     df["EMA9"] = df["Close"].ewm(
         span=9, adjust=False
@@ -80,15 +108,18 @@ def analisar(moeda, tempo):
         span=9, adjust=False
     ).mean()
 
-    tp = (df["High"] + df["Low"] + df["Close"])/3
-    dia = df["Time"].dt.tz_convert("UTC").dt.date
-
-    df["VWAP"] = (
-        (tp*df["Volume"]).groupby(dia).cumsum()
-        / df["Volume"].groupby(dia).cumsum()
+    df["VolRatio"] = (
+        df["Volume"] /
+        df["Volume"].shift(1).rolling(20).mean()
     )
 
-    df["VolumeMedio"] = df["Volume"].shift(1).rolling(20).mean()
+    df["Resistencia"] = (
+        df["High"].shift(1).rolling(20).max()
+    )
+
+    df["Suporte"] = (
+        df["Low"].shift(1).rolling(20).min()
+    )
 
     return df
 
@@ -97,53 +128,141 @@ def tendencia(u):
         u["EMA9"] > u["EMA21"]
         and 50 < u["RSI"] < 70
         and u["MACD"] > u["Signal"]
-        and u["Close"] > u["VWAP"]
     ):
-        return "🟢 Alta"
+        return "Alta"
 
     if (
         u["EMA9"] < u["EMA21"]
         and 30 < u["RSI"] < 50
         and u["MACD"] < u["Signal"]
-        and u["Close"] < u["VWAP"]
     ):
-        return "🔴 Baixa"
+        return "Baixa"
 
-    return "🟡 Aguardar"
+    return "Neutra"
 
-moeda = st.selectbox(
-    "Criptomoeda",
-    ["BTCUSDT", "ETHUSDT", "SOLUSDT",
-     "BNBUSDT", "XRPUSDT", "DOGEUSDT",
-     "ADAUSDT", "PEPEUSDT", "LINKUSDT",
-     "AVAXUSDT"]
-)
+def escanear(symbol, intervalo):
+    try:
+        df = analisar(symbol, intervalo)
+        u = df.iloc[-1]
 
-tempo = st.selectbox(
+        confirmacao = analisar(symbol, "15m")
+        t15 = tendencia(confirmacao.iloc[-1])
+        t = tendencia(u)
+
+        atraso = (
+            pd.Timestamp.now(tz="UTC").timestamp()*1000
+            - u["End"]
+        ) / 1000
+
+        segundos = int(intervalo[:-1])*60
+
+        evento = "Sem rompimento"
+
+        if atraso > segundos*2 + 30:
+            evento = "Dados atrasados"
+
+        elif u["Close"] > u["Resistencia"]:
+            evento = "Rompimento superior"
+
+        elif u["Close"] < u["Suporte"]:
+            evento = "Rompimento inferior"
+
+        return {
+            "Moeda": symbol,
+            "Preço USDT": float(u["Close"]),
+            "RSI": round(float(u["RSI"]), 2),
+            "Tendência": t,
+            "Tendência 15m": t15,
+            "Volume x média": round(
+                float(u["VolRatio"]), 2
+            ),
+            "Evento": evento
+        }
+
+    except Exception:
+        return {
+            "Moeda": symbol,
+            "Evento": "Falha na consulta"
+        }
+
+intervalo = st.selectbox(
     "Tempo gráfico",
-    ["1m", "3m", "5m", "15m"]
+    ["1m", "3m", "5m"]
 )
 
 auto = st.toggle(
-    "Atualização automática (30 segundos)",
+    "Atualização automática (60 segundos)",
     value=True
 )
 
-st.warning(
-    "Análise experimental. Não garante lucro."
+st.info(
+    "Monitoramento experimental. "
+    "Nenhuma ordem é executada."
 )
 
-@st.fragment(run_every="30s" if auto else None)
-def painel():
-    st.button("🔄 Atualizar análise")
+@st.fragment(run_every="60s" if auto else None)
+def radar():
+    st.button("🔄 Atualizar radar")
 
     try:
-        df = analisar(moeda, tempo)
-        u = df.iloc[-1]
+        lista = moedas()
+
+        with st.spinner("Analisando mercado..."):
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                resultados = list(pool.map(
+                    lambda s: escanear(s, intervalo),
+                    lista
+                ))
+
+        tabela = pd.DataFrame(resultados)
+
+        st.subheader("📡 Radar de 20 criptomoedas")
 
         st.caption(
-            "Última vela fechada: " + str(u["Time"])
+            "Atualizado: " + str(
+                pd.Timestamp.now(
+                    tz="America/Sao_Paulo"
+                ).strftime("%H:%M:%S")
+            )
         )
+
+        st.dataframe(
+            tabela,
+            hide_index=True,
+            use_container_width=True
+        )
+
+        st.subheader("🔔 Eventos técnicos")
+
+        eventos = tabela[
+            tabela["Evento"].isin([
+                "Rompimento superior",
+                "Rompimento inferior"
+            ])
+        ]
+
+        if eventos.empty:
+            st.info("Nenhum rompimento detectado.")
+
+        else:
+            for _, linha in eventos.iterrows():
+                st.warning(
+                    linha["Moeda"] + " | "
+                    + linha["Evento"]
+                    + " | Volume: "
+                    + str(linha["Volume x média"])
+                    + "x"
+                )
+
+        st.subheader("📊 Gráfico detalhado")
+
+        moeda = st.selectbox(
+            "Selecione uma criptomoeda",
+            lista
+        )
+
+        df = analisar(moeda, intervalo)
+        u = df.iloc[-1]
 
         a, b = st.columns(2)
 
@@ -157,19 +276,9 @@ def painel():
             f'{u["RSI"]:.2f}'
         )
 
-        st.subheader("Análise técnica")
-
-        sinal = tendencia(u)
-
-        if sinal == "🟢 Alta":
-            st.success(sinal)
-        elif sinal == "🔴 Baixa":
-            st.error(sinal)
-        else:
-            st.info(sinal)
-
-        if u["Volume"] > u["VolumeMedio"]*2:
-            st.warning("⚡ Volume acima da média")
+        st.caption(
+            "Última vela: " + str(u["Time"])
+        )
 
         fig = go.Figure()
 
@@ -182,71 +291,37 @@ def painel():
             name="Velas"
         ))
 
-        for indicador in ["EMA9", "EMA21", "VWAP"]:
+        for c in ["EMA9", "EMA21"]:
             fig.add_trace(go.Scatter(
                 x=df["Time"],
-                y=df[indicador],
-                name=indicador
+                y=df[c],
+                name=c
             ))
 
         fig.update_layout(
             template="plotly_dark",
-            xaxis_rangeslider_visible=False,
             height=450,
+            xaxis_rangeslider_visible=False,
             margin=dict(l=5,r=5,t=20,b=5)
         )
 
         st.plotly_chart(
-            fig, use_container_width=True
+            fig,
+            use_container_width=True
         )
-
-        st.subheader("Suporte e resistência")
 
         st.write(
             "Suporte:",
-            f'{df["Low"].tail(20).min():.8g}'
+            f'{u["Suporte"]:.8g}'
         )
 
         st.write(
             "Resistência:",
-            f'{df["High"].tail(20).max():.8g}'
-        )
-
-        st.subheader("📡 Radar Binance")
-
-        tickers = api("/ticker/24hr")
-
-        lista = [
-            t for t in tickers
-            if t["symbol"].endswith("USDT")
-        ]
-
-        lista.sort(
-            key=lambda t: float(t["quoteVolume"]),
-            reverse=True
-        )
-
-        radar = []
-
-        for t in lista[:20]:
-            radar.append({
-                "Moeda": t["symbol"],
-                "Preço": t["lastPrice"],
-                "24h %": round(
-                    float(t["priceChangePercent"]), 2
-                ),
-                "Volume USDT": round(
-                    float(t["quoteVolume"]), 2
-                )
-            })
-
-        st.dataframe(
-            pd.DataFrame(radar),
-            use_container_width=True,
-            hide_index=True
+            f'{u["Resistencia"]:.8g}'
         )
 
     except Exception as e:
-        st.error(f"Erro ao consultar Binance: {e}")
+        st.error(f"Erro na consulta: {e}")
 
-painel()
+radar()
+    
