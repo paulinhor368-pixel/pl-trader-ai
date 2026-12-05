@@ -191,7 +191,7 @@ elif page=='Radar':
             def worker(s):
                 try:
                     r=load(s,'1m').iloc[-1]; fresh=time.time()*1000-r.End<120000
-                    return {'Moeda':s,'Preço':r.Close,'RSI':r.rsi,'ADX':r.adx,'ATR %':r.atr_pct*100,'Volume x':r.vol,'Evento':('Rompimento' if r.Close>r.res else 'Observação') if fresh else 'Atrasado','Operacional':'Consultar Paper Trading' if (s,'1m') in approved and fresh else 'Bloqueado'}
+                    return {'Moeda':s,'Preço':r.Close,'RSI':r.rsi,'ADX':r.adx,'ATR %':r.atr_pct*100,'Volume x':r.vol,'Evento':('Rompimento' if r.Close>r.res else 'Observação') if fresh else 'Atrasado','Operacional':'Consultar Paper Trading' if any(k[0]==s for k in approved) and fresh else 'Bloqueado'}
                 except Exception: return {'Moeda':s,'Evento':'Indisponível'}
             with ThreadPoolExecutor(max_workers=4) as pool: rows=list(pool.map(worker,universe()[:count]))
             st.dataframe(pd.DataFrame(rows),hide_index=True)
@@ -207,23 +207,38 @@ elif page=='Gráfico':
     except Exception as e: st.error(str(e))
 elif page=='Paper Trading':
     st.caption('Simulação por velas fechadas. Sem execução real. Mantenha esta aba aberta.')
-    if not st.session_state.approved: st.warning('Nenhuma estratégia aprovada. Execute o backtest primeiro.')
+    livre=st.toggle('Modo treinamento livre (não validado)',value=False)
+    if livre:
+        st.warning('Estratégia NÃO VALIDADA. Somente dinheiro fictício; não use os sinais como recomendação de compra.')
+        symbol=st.selectbox('Moeda de treinamento',['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT','ADAUSDT','LINKUSDT','DOGEUSDT'])
+        tf=st.selectbox('Intervalo de treinamento',['5m','15m','30m','1h'],index=2)
+        name=st.selectbox('Estratégia experimental',NAMES[:6])
+        key=(symbol,tf)
+        cfg={'name':name,'model':None,'fee':.001,'slip':.0005,'sm':2.,'tm':3.,'exposure':.1,'capital':100.,'threshold':.5}
+        st.caption('100 USDT fictícios; exposição 10%; taxa 0,10% e slippage 0,05% por lado; stop 2 ATR e alvo 3 ATR.')
+    elif not st.session_state.approved:
+        st.warning('Nenhuma estratégia aprovada. Ative o treinamento livre para simular.')
     else:
-        key=st.selectbox('Estratégia aprovada',list(st.session_state.approved),format_func=lambda x:' / '.join(x)); cfg=st.session_state.approved[key]; auto=st.toggle('Monitorar a cada 60 segundos')
+        key=st.selectbox('Estratégia aprovada',list(st.session_state.approved),format_func=lambda x:' / '.join(x)); cfg=st.session_state.approved[key]
+    if livre or st.session_state.approved:
+        paper_key=('livre',*key,cfg['name']) if livre else key
+        if st.button('Reiniciar saldo fictício desta estratégia'):
+            st.session_state.paper.pop(paper_key,None)
+        auto=st.toggle('Monitorar a cada 60 segundos')
         @st.fragment(run_every='60s' if auto else None)
         def paper():
             st.button('Consultar nova vela')
             try:
                 d=dataset(*key); r=d.iloc[-1]; now=time.time()*1000
                 if now-r.End>SEC[key[1]]*1000+60000: st.warning('Dados atrasados'); return
-                p=st.session_state.paper.setdefault(key,{'cash':cfg['capital'],'qty':0.,'last':int(r.End),'pending':False,'stop':0.,'target':0.})
+                p=st.session_state.paper.setdefault(paper_key,{'cash':cfg['capital'],'qty':0.,'last':int(r.End),'pending':False,'stop':0.,'target':0.})
                 s=signals(d,cfg['name'],cfg['model'],cfg['threshold']); new=d.index[d.End>p['last']].tolist()
                 if new and d.End.iloc[new[0]]-p['last']!=SEC[key[1]]*1000: st.error('Lacuna no monitoramento. Simulação suspensa.'); return
                 for i in new:
                     u=d.iloc[i]; prev=d.iloc[i-1]; fee=cfg['fee']; slip=cfg['slip']
                     if not p['qty'] and p['pending']:
                         cost=p['cash']*cfg['exposure']; entry=u.Open*(1+slip); p['qty']=cost*(1-fee)/entry; p['cash']-=cost; p['stop']=entry-cfg['sm']*prev.atr; p['target']=entry+cfg['tm']*prev.atr
-                        st.session_state.events.append({'Moeda':key[0],'Intervalo':key[1],'Estratégia':cfg['name'],'Vela':str(pd.to_datetime(u.Time,unit='ms',utc=True)),'Evento':'Compra simulada','Preço':entry,'Quantidade':p['qty'],'Saldo':p['cash']})
+                        st.session_state.events.append({'Modo':'Treinamento não validado' if livre else 'Aprovado','Moeda':key[0],'Intervalo':key[1],'Estratégia':cfg['name'],'Vela':str(pd.to_datetime(u.Time,unit='ms',utc=True)),'Evento':'Compra simulada','Preço':entry,'Quantidade':p['qty'],'Saldo':p['cash']})
                     if p['qty']:
                         price=None
                         if u.Open<=p['stop']: price=u.Open
@@ -232,11 +247,11 @@ elif page=='Paper Trading':
                         elif u.High>=p['target']: price=p['target']
                         elif prev.e9<prev.e21: price=u.Close
                         if price is not None:
-                            sold=p['qty']; p['cash']+=sold*price*(1-slip)*(1-fee); p['qty']=0.; st.session_state.events.append({'Moeda':key[0],'Vela':str(pd.to_datetime(u.Time,unit='ms',utc=True)),'Evento':'Venda simulada','Preço':price,'Quantidade':sold,'Saldo':p['cash'],'Intervalo':key[1],'Estratégia':cfg['name']})
+                            sold=p['qty']; p['cash']+=sold*price*(1-slip)*(1-fee); p['qty']=0.; st.session_state.events.append({'Modo':'Treinamento não validado' if livre else 'Aprovado','Moeda':key[0],'Vela':str(pd.to_datetime(u.Time,unit='ms',utc=True)),'Evento':'Venda simulada','Preço':price,'Quantidade':sold,'Saldo':p['cash'],'Intervalo':key[1],'Estratégia':cfg['name']})
                         else: p['stop']=max(p['stop'],u.Close-cfg['sm']*u.atr)
                     p['pending']=bool(s[i]) and not p['qty']; p['last']=int(u.End)
                 if not new and not p['qty']: p['pending']=bool(s[-1])
-                st.metric('Patrimônio fictício',f"{p['cash']+p['qty']*r.Close*(1-cfg['fee'])*(1-cfg['slip']):.2f} USDT"); st.write('Posição aberta' if p['qty'] else 'Aguardando'); st.write('Sinal para próxima vela' if p['pending'] else 'Sem novo sinal')
+                st.metric('Patrimônio fictício',f"{p['cash']+p['qty']*r.Close*(1-cfg['fee'])*(1-cfg['slip']):.2f} USDT"); st.write('Posição aberta' if p['qty'] else 'Aguardando'); st.write('Sinal simulado para próxima vela' if p['pending'] else 'Sem novo sinal')
             except Exception as e: st.error(str(e))
         paper()
 else:
