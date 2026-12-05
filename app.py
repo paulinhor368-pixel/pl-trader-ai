@@ -25,14 +25,27 @@ def snapshot(count, period):
     def worker(x):
         try:
             price = float(x['lastPrice'])
+            candles = api('/klines', symbol=x['symbol'], interval='1d' if period == '24h' else period, limit=102)
             if period == '24h':
                 change = float(x['priceChangePercent'])
             else:
-                candles = api('/klines', symbol=x['symbol'], interval=period, limit=2)
                 if len(candles)<2: raise ValueError('Histórico insuficiente')
                 opening = float(candles[-1][1])
                 change = (price/opening-1)*100
-            return {'Moeda':x['symbol'], 'Preço USDT':price, 'Variação %':change, 'Volume 24h USDT':float(x['quoteVolume'])}
+            closed = [k for k in candles if int(k[6]) < int(datetime.now().timestamp()*1000)]
+            closes = pd.Series([float(k[4]) for k in closed], dtype=float)
+            alerts = {}
+            for n in (7,25,99):
+                ma = closes.rolling(n).mean()
+                if len(closes) < n+1:
+                    alerts[f'MA {n}'] = 'Sem histórico'
+                elif closes.iloc[-2] <= ma.iloc[-2] and closes.iloc[-1] > ma.iloc[-1]:
+                    alerts[f'MA {n}'] = '🟢 Cruzou para cima'
+                elif closes.iloc[-2] >= ma.iloc[-2] and closes.iloc[-1] < ma.iloc[-1]:
+                    alerts[f'MA {n}'] = '🔴 Cruzou para baixo'
+                else:
+                    alerts[f'MA {n}'] = 'Acima' if closes.iloc[-1] > ma.iloc[-1] else 'Abaixo' if closes.iloc[-1] < ma.iloc[-1] else 'Igual'
+            return {**alerts, 'Vela fechada': datetime.fromtimestamp(int(closed[-1][6])/1000, ZoneInfo('America/Sao_Paulo')).strftime('%d/%m %H:%M') if closed else '—', 'Moeda':x['symbol'], 'Preço USDT':price, 'Variação %':change, 'Volume 24h USDT':float(x['quoteVolume'])}
         except Exception:
             return None
     with ThreadPoolExecutor(max_workers=5) as pool:
@@ -67,10 +80,20 @@ def radar():
         st.progress(len(up)/len(d),text=f'{len(up)/len(d):.0%} das moedas consultadas acima de +0,50%')
         if len(d)<total: st.warning(f'{total-len(d)} moedas indisponíveis nesta consulta.')
         fmt = {'Preço USDT':st.column_config.NumberColumn(format='%.8f'),'Variação %':st.column_config.NumberColumn(format='%.3f%%'),'Volume 24h USDT':st.column_config.NumberColumn(format='%.0f')}
+        st.subheader('Cruzamentos das médias móveis 7, 25 e 99')
+        st.caption('SMA dos fechamentos. Alertas confirmados na última vela fechada, independentemente do filtro de 0,50%. Em 24h, as médias usam velas diárias UTC. O alerta permanece até a próxima vela fechar; não é previsão.')
+        cols = ['Moeda','Preço USDT','Variação %','MA 7','MA 25','MA 99','Vela fechada']
+        for direction, label in [('🟢','🟢 Cruzamentos para cima'),('🔴','🔴 Cruzamentos para baixo')]:
+            mask = d[['MA 7','MA 25','MA 99']].apply(lambda s: s.str.startswith(direction)).any(axis=1)
+            st.markdown('**'+label+'**')
+            if mask.any(): st.dataframe(d.loc[mask,cols],hide_index=True,column_config=fmt,use_container_width=True)
+            else: st.info('Nenhum cruzamento confirmado nesta consulta.')
+        with st.expander('Posição de todas as moedas em relação às médias'):
+            st.dataframe(d[cols],hide_index=True,column_config=fmt,use_container_width=True)
         st.subheader('🟢 Altas acima de +0,50%')
-        st.dataframe(up,hide_index=True,column_config=fmt,use_container_width=True)
+        st.dataframe(up[["Moeda","Preço USDT","Variação %","Volume 24h USDT"]],hide_index=True,column_config=fmt,use_container_width=True)
         st.subheader('🔴 Baixas abaixo de −0,50%')
-        st.dataframe(down,hide_index=True,column_config=fmt,use_container_width=True)
+        st.dataframe(down[["Moeda","Preço USDT","Variação %","Volume 24h USDT"]],hide_index=True,column_config=fmt,use_container_width=True)
         st.caption('Movimentos entre −0,50% e +0,50%, inclusive, ficam fora dos rankings.')
         st.caption('Alta e baixa descrevem movimentos observados, não previsões. A amostra inclui apenas pares USDT selecionados por volume.')
     except Exception as e:
