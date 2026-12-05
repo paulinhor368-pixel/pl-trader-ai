@@ -2,49 +2,59 @@ import streamlit as st
 import requests
 import pandas as pd
 import plotly.graph_objects as go
+import math
+import io
+import wave
+import struct
+import base64
 from concurrent.futures import ThreadPoolExecutor
 
 st.set_page_config(
-    page_title="PL Trader AI 4.0",
+    page_title="PL Trader AI 5.0",
     page_icon="📡",
     layout="wide"
 )
 
-st.title("📡 PL Trader AI 4.0")
-st.caption("BINANCE PRO | SCALPING SPOT")
-
 BASE = "https://data-api.binance.vision/api/v3"
 
-STABLE = {
-    "USDC", "FDUSD", "TUSD", "DAI",
-    "USDP", "USD1", "RLUSD", "USDE",
-    "BUSD", "PYUSD", "EUR", "EURI",
-    "USDS", "USDG", "BFUSD"
-}
+STABLE = set("""
+USDC FDUSD TUSD DAI USDP USD1 RLUSD USDE
+BUSD PYUSD EUR EURI USDS USDG BFUSD U
+RWUSD USDD USDJ USDQ USDT USDF USDTB
+AEUR EURC XAUT PAXG WBTC WETH
+""".split())
 
-def api(endpoint, params=None):
+def api(path, params=None):
     r = requests.get(
-        BASE + endpoint,
+        BASE + path,
         params=params,
-        timeout=15
+        timeout=12
     )
+    if r.status_code in (418, 429):
+        raise RuntimeError("Limite da API. Aguarde.")
     r.raise_for_status()
     return r.json()
 
 @st.cache_data(ttl=300)
 def moedas():
     info = api("/exchangeInfo")
+
     ativos = {
-        s["symbol"] for s in info["symbols"]
+        s["symbol"]
+        for s in info["symbols"]
         if s["status"] == "TRADING"
         and s["quoteAsset"] == "USDT"
-        and s["baseAsset"] not in STABLE
         and s.get("isSpotTradingAllowed", False)
+        and s["baseAsset"] not in STABLE
+        and not s["baseAsset"].endswith(
+            ("BULL", "BEAR", "UP", "DOWN", "B")
+        )
     }
 
     lista = [
         t for t in api("/ticker/24hr")
         if t["symbol"] in ativos
+        and abs(float(t["lastPrice"])-1) > 0.015
     ]
 
     lista.sort(
@@ -52,74 +62,81 @@ def moedas():
         reverse=True
     )
 
-    return [t["symbol"] for t in lista[:20]]
+    return [t["symbol"] for t in lista[:50]]
 
-@st.cache_data(ttl=60)
-def analisar(symbol, intervalo):
-    dados = api("/klines", {
+@st.cache_data(ttl=60, max_entries=500)
+def dados(symbol, intervalo, limite=250):
+    raw = api("/klines", {
         "symbol": symbol,
         "interval": intervalo,
-        "limit": 200
+        "limit": limite
     })
 
-    df = pd.DataFrame(dados, columns=[
+    df = pd.DataFrame(raw, columns=[
         "Time", "Open", "High", "Low",
         "Close", "Volume", "End", "Quote",
         "Trades", "Buy", "BuyQuote", "Ignore"
     ])
 
-    for c in ["Open", "High", "Low",
-              "Close", "Volume"]:
+    for c in [
+        "Open", "High", "Low",
+        "Close", "Volume", "Quote"
+    ]:
         df[c] = df[c].astype(float)
 
     agora = pd.Timestamp.now(tz="UTC")
+
     df = df[
         df["End"] < agora.timestamp()*1000
-    ].copy()
+    ].copy().reset_index(drop=True)
 
-    if len(df) < 50:
+    if len(df) < 60:
         raise ValueError("Dados insuficientes")
 
     df["Time"] = pd.to_datetime(
         df["Time"], unit="ms", utc=True
     ).dt.tz_convert("America/Sao_Paulo")
 
-    df["EMA9"] = df["Close"].ewm(
+    c = df["Close"]
+
+    df["EMA9"] = c.ewm(
         span=9, adjust=False
     ).mean()
 
-    df["EMA21"] = df["Close"].ewm(
+    df["EMA21"] = c.ewm(
         span=21, adjust=False
     ).mean()
 
-    delta = df["Close"].diff()
+    delta = c.diff()
 
-    ganho = delta.clip(lower=0).ewm(
+    g = delta.clip(lower=0).ewm(
         alpha=1/14, adjust=False
     ).mean()
 
-    perda = (-delta.clip(upper=0)).ewm(
+    p = (-delta.clip(upper=0)).ewm(
         alpha=1/14, adjust=False
     ).mean()
 
-    df["RSI"] = 100 - 100/(1+ganho/perda)
-
-    df.loc[
-        (ganho == 0) & (perda == 0), "RSI"
-    ] = 50
+    df["RSI"] = 100 - 100/(1+g/p)
+    df.loc[(g == 0) & (p == 0), "RSI"] = 50
 
     df["MACD"] = (
-        df["Close"].ewm(span=12, adjust=False).mean()
-        - df["Close"].ewm(span=26, adjust=False).mean()
+        c.ewm(span=12, adjust=False).mean()
+        - c.ewm(span=26, adjust=False).mean()
     )
 
     df["Signal"] = df["MACD"].ewm(
         span=9, adjust=False
     ).mean()
 
+    df["VWAP"] = (
+        df["Quote"].rolling(60).sum()
+        / df["Volume"].rolling(60).sum()
+    )
+
     df["VolRatio"] = (
-        df["Volume"] /
-        df["Volume"].shift(1).rolling(20).mean()
+        df["Volume"]
+        / df["Volume"].shift(1).rolling(20).mean()
     )
 
     df["Resistencia"] = (
@@ -132,76 +149,62 @@ def analisar(symbol, intervalo):
 
     return df
 
-def tendencia(u):
-    if (
-        u["EMA9"] > u["EMA21"]
-        and 50 < u["RSI"] < 70
-        and u["MACD"] > u["Signal"]
-    ):
-        return "Alta"
-
-    if (
-        u["EMA9"] < u["EMA21"]
-        and 30 < u["RSI"] < 50
-        and u["MACD"] < u["Signal"]
-    ):
-        return "Baixa"
-
-    return "Neutra"
-
-def atualizado(u, minutos):
+def fresco(u, minutos):
     atraso = (
         pd.Timestamp.now(tz="UTC").timestamp()*1000
         - u["End"]
-    ) / 1000
+    )/1000
 
-    return atraso <= minutos*60*2 + 30
+    return 0 <= atraso <= minutos*60+90
+
+def pontos(u):
+    regras = [
+        u["EMA9"] > u["EMA21"],
+        50 < u["RSI"] < 70,
+        u["MACD"] > u["Signal"],
+        u["Close"] > u["VWAP"],
+        u["VolRatio"] >= 1.5
+    ]
+
+    return int(sum(regras)*20)
+
+def tendencia(u):
+    if u["EMA9"] > u["EMA21"]:
+        return "Alta"
+    if u["EMA9"] < u["EMA21"]:
+        return "Baixa"
+    return "Neutra"
 
 def escanear(symbol):
     try:
-        u = analisar(symbol, "1m").iloc[-1]
-        u5 = analisar(symbol, "5m").iloc[-1]
-        u15 = analisar(symbol, "15m").iloc[-1]
+        u = dados(symbol, "1m").iloc[-1]
+        a = dados(symbol, "5m").iloc[-1]
+        b = dados(symbol, "15m").iloc[-1]
 
-        t1 = tendencia(u)
-        t5 = tendencia(u5)
-        t15 = tendencia(u15)
+        valido = (
+            fresco(u, 1)
+            and fresco(a, 5)
+            and fresco(b, 15)
+        )
 
         evento = "Sem rompimento"
 
-        if not (
-            atualizado(u, 1)
-            and atualizado(u5, 5)
-            and atualizado(u15, 15)
-        ):
+        if not valido:
             evento = "Dados atrasados"
-
         elif u["Close"] > u["Resistencia"]:
             evento = "Rompimento superior"
-
         elif u["Close"] < u["Suporte"]:
             evento = "Rompimento inferior"
-
-        alinhamento = "Misto"
-
-        if t1 == t5 == t15 == "Alta":
-            alinhamento = "Alta alinhada"
-
-        elif t1 == t5 == t15 == "Baixa":
-            alinhamento = "Baixa alinhada"
-
-        if evento == "Dados atrasados":
-            alinhamento = "Indisponível"
 
         return {
             "Moeda": symbol,
             "Preço": float(u["Close"]),
+            "Pontos": pontos(u) if valido else None,
             "RSI": round(float(u["RSI"]), 2),
-            "1m": t1,
-            "5m": t5,
-            "15m": t15,
+            "1m": tendencia(u),
+            "5m": tendencia(a),
+            "15m": tendencia(b),
             "Volume x": round(float(u["VolRatio"]), 2),
-            "Alinhamento": alinhamento,
             "Evento": evento,
             "Vela": str(u["Time"])
         }
@@ -209,92 +212,155 @@ def escanear(symbol):
     except Exception:
         return {
             "Moeda": symbol,
-            "Evento": "Falha na consulta"
+            "Pontos": None,
+            "Evento": "Consulta indisponível"
         }
+
+def som():
+    buffer = io.BytesIO()
+
+    with wave.open(buffer, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(22050)
+
+        for i in range(11025):
+            valor = int(
+                6000*math.sin(
+                    2*math.pi*880*i/22050
+                )
+            )
+            w.writeframesraw(
+                struct.pack("<h", valor)
+            )
+
+    audio = base64.b64encode(
+        buffer.getvalue()
+    ).decode()
+
+    st.markdown(
+        f'<audio autoplay src="data:audio/wav;base64,{audio}"></audio>',
+        unsafe_allow_html=True
+    )
+
+st.title("📡 PL Trader AI 5.0")
+st.caption("BINANCE SPOT | LABORATÓRIO DE ANÁLISE")
+
+st.warning(
+    "Modo experimental. Pontuação técnica não "
+    "representa probabilidade de lucro."
+)
 
 if "historico" not in st.session_state:
     st.session_state.historico = []
 
-auto = st.toggle(
-    "Atualização automática a cada 60s",
-    value=True
+if "vistos" not in st.session_state:
+    st.session_state.vistos = set()
+
+pagina = st.radio(
+    "Menu",
+    ["Radar", "Gráfico", "Backtest", "Histórico"],
+    horizontal=True
 )
 
-st.info(
-    "Monitoramento experimental. "
-    "Nenhuma ordem real é executada."
-)
+if pagina == "Radar":
 
-@st.fragment(run_every="60s" if auto else None)
-def radar():
-    if st.button("🔄 Atualizar radar"):
-        analisar.clear()
-        moedas.clear()
+    quantidade = st.selectbox(
+        "Quantidade de moedas",
+        [10, 20, 30, 50],
+        index=1
+    )
+
+    auto = st.toggle(
+        "Atualização automática (60s)",
+        value=True
+    )
+
+    audio = st.toggle(
+        "Som experimental",
+        value=False
+    )
+
+    if st.button("Testar som"):
+        som()
+
+    @st.fragment(run_every="60s" if auto else None)
+    def radar():
+        st.button("🔄 Atualizar radar")
+
+        try:
+            lista = moedas()[:quantidade]
+
+            with st.spinner("Consultando Binance..."):
+                with ThreadPoolExecutor(
+                    max_workers=4
+                ) as pool:
+                    resultados = list(
+                        pool.map(escanear, lista)
+                    )
+
+            tabela = pd.DataFrame(resultados)
+
+            st.caption(
+                "Consulta: " + pd.Timestamp.now(
+                    tz="America/Sao_Paulo"
+                ).strftime("%H:%M:%S")
+            )
+
+            st.dataframe(
+                tabela,
+                hide_index=True,
+                use_container_width=True
+            )
+
+            st.subheader("Eventos técnicos")
+
+            novos = 0
+            total = 0
+
+            for item in resultados:
+                evento = item["Evento"]
+
+                if evento not in [
+                    "Rompimento superior",
+                    "Rompimento inferior"
+                ]:
+                    continue
+
+                total += 1
+
+                st.info(
+                    item["Moeda"] + " | " + evento
+                    + " | Volume: "
+                    + str(item["Volume x"]) + "x"
+                )
+
+                chave = (
+                    item["Moeda"],
+                    item["Vela"],
+                    evento
+                )
+
+                if chave not in st.session_state.vistos:
+                    st.session_state.vistos.add(chave)
+                    st.session_state.historico.append(item)
+                    novos += 1
+
+            if total == 0:
+                st.info("Nenhum rompimento detectado.")
+
+            if novos and audio:
+                som()
+
+        except Exception as e:
+            st.error(str(e))
+
+    radar()
+
+elif pagina == "Gráfico":
 
     try:
         lista = moedas()
-
-        if not lista:
-            st.warning("Nenhuma moeda disponível.")
-            return
-
-        with st.spinner("Analisando criptomoedas..."):
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                resultados = list(pool.map(
-                    escanear, lista
-                ))
-
-        tabela = pd.DataFrame(resultados)
-
-        st.subheader("📡 Radar inteligente")
-
-        st.caption(
-            "Atualizado: " + pd.Timestamp.now(
-                tz="America/Sao_Paulo"
-            ).strftime("%H:%M:%S")
-        )
-
-        st.dataframe(
-            tabela,
-            hide_index=True,
-            use_container_width=True
-        )
-
-        st.subheader("🔔 Alertas técnicos")
-
-        total = 0
-
-        for item in resultados:
-            evento = item.get("Evento", "")
-
-            if evento not in [
-                "Rompimento superior",
-                "Rompimento inferior"
-            ]:
-                continue
-
-            total += 1
-
-            st.warning(
-                item["Moeda"] + " | " + evento
-                + " | Volume: "
-                + str(item["Volume x"]) + "x"
-            )
-
-            registro = {
-                "Moeda": item["Moeda"],
-                "Vela": item["Vela"],
-                "Evento": evento,
-                "Preço": item["Preço"]
-            }
-
-            if registro not in st.session_state.historico:
-                st.session_state.historico.append(registro)
-
-        if total == 0:
-            st.info("Nenhum rompimento detectado.")
-
-        st.subheader("📊 Análise detalhada")
 
         moeda = st.selectbox(
             "Criptomoeda", lista
@@ -302,44 +368,37 @@ def radar():
 
         tempo = st.selectbox(
             "Tempo gráfico",
-            ["1m", "5m", "15m"]
+            ["1m", "5m", "15m", "1h"]
         )
 
-        df = analisar(moeda, tempo)
+        df = dados(moeda, tempo)
         u = df.iloc[-1]
 
-        a, b = st.columns(2)
-
-        a.metric(
-            "Preço USDT",
+        st.metric(
+            "Último fechamento USDT",
             f'{u["Close"]:.8g}'
         )
 
-        b.metric(
-            "RSI",
-            f'{u["RSI"]:.2f}'
-        )
+        st.metric("RSI", f'{u["RSI"]:.2f}')
 
         st.caption(
-            "Última vela: " + str(u["Time"])
+            "Vela: " + str(u["Time"])
         )
 
-        if not atualizado(u, int(tempo[:-1])):
-            st.warning("Cotação atrasada.")
+        minutos = 60 if tempo == "1h" else int(tempo[:-1])
+
+        if fresco(u, minutos):
+            st.metric(
+                "Pontuação técnica",
+                f"{pontos(u)}/100"
+            )
+        else:
+            st.warning("Dados atrasados")
 
         st.write("Tendência:", tendencia(u))
-        st.write(
-            "EMA9 acima da EMA21:",
-            "Sim" if u["EMA9"] > u["EMA21"] else "Não"
-        )
-        st.write(
-            "MACD acima do sinal:",
-            "Sim" if u["MACD"] > u["Signal"] else "Não"
-        )
-        st.write(
-            "Volume relativo:",
-            f'{u["VolRatio"]:.2f}x'
-        )
+        st.write("Volume relativo:", round(u["VolRatio"], 2))
+        st.write("Suporte:", u["Suporte"])
+        st.write("Resistência:", u["Resistencia"])
 
         fig = go.Figure()
 
@@ -352,7 +411,7 @@ def radar():
             name="Velas"
         ))
 
-        for c in ["EMA9", "EMA21"]:
+        for c in ["EMA9", "EMA21", "VWAP"]:
             fig.add_trace(go.Scatter(
                 x=df["Time"],
                 y=df[c],
@@ -367,84 +426,191 @@ def radar():
         )
 
         st.plotly_chart(
-            fig, use_container_width=True
+            fig,
+            use_container_width=True,
+            theme=None
         )
 
-        st.write(
-            "Suporte:",
-            f'{u["Suporte"]:.8g}'
-        )
-
-        st.write(
-            "Resistência:",
-            f'{u["Resistencia"]:.8g}'
+        st.caption(
+            "VWAP móvel de 60 velas."
         )
 
     except Exception as e:
-        st.error(f"Erro na consulta: {e}")
+        st.error(str(e))
 
-radar()
+elif pagina == "Backtest":
 
-st.divider()
-st.subheader("🧪 Simulador de operações")
+    st.subheader("🧪 Teste histórico")
 
-capital = st.number_input(
-    "Capital fictício em USDT",
-    min_value=1.0,
-    value=100.0
-)
-
-variacao = st.number_input(
-    "Variação simulada do preço (%)",
-    min_value=-100.0,
-    value=0.0,
-    step=0.1
-)
-
-taxa = st.number_input(
-    "Taxa por operação (%)",
-    min_value=0.0,
-    max_value=10.0,
-    value=0.1,
-    step=0.01
-)
-
-f = taxa/100
-
-final = capital*(1-f)*(1+variacao/100)*(1-f)
-resultado = final-capital
-
-st.metric(
-    "Saldo simulado",
-    f"{final:.2f} USDT",
-    f"{resultado:+.2f} USDT"
-)
-
-st.caption(
-    "Simulação de compra e venda spot. "
-    "Não inclui spread ou slippage."
-)
-
-st.divider()
-st.subheader("📋 Histórico de eventos")
-
-if st.session_state.historico:
-    hist = pd.DataFrame(
-        st.session_state.historico
+    st.caption(
+        "Estratégia experimental de cruzamento "
+        "EMA9/EMA21. Compra simulada na abertura "
+        "da vela seguinte ao cruzamento."
     )
 
-    st.dataframe(
-        hist,
-        hide_index=True,
-        use_container_width=True
+    moeda = st.selectbox(
+        "Moeda para teste",
+        ["BTCUSDT", "ETHUSDT", "SOLUSDT",
+         "BNBUSDT", "XRPUSDT"]
     )
 
-    st.download_button(
-        "Baixar histórico CSV",
-        hist.to_csv(index=False),
-        file_name="historico_trader.csv",
-        mime="text/csv"
+    tempo = st.selectbox(
+        "Intervalo",
+        ["1m", "5m", "15m", "1h"]
     )
 
-else:
-    st.info("Nenhum evento registrado na sessão.")
+    capital = st.number_input(
+        "Capital fictício USDT",
+        min_value=10.0,
+        value=100.0
+    )
+
+    taxa = st.number_input(
+        "Taxa por lado (%)",
+        min_value=0.0,
+        max_value=5.0,
+        value=0.1
+    )/100
+
+    slip = st.number_input(
+        "Slippage por lado (%)",
+        min_value=0.0,
+        max_value=5.0,
+        value=0.05
+    )/100
+
+    if st.button("Executar backtest"):
+        try:
+            df = dados(moeda, tempo, 1000)
+
+            saldo = capital
+            quantidade = 0
+            entrada = 0
+            operacoes = []
+            curva = [capital]
+
+            for i in range(60, len(df)):
+                anterior = df.iloc[i-2]
+                sinal = df.iloc[i-1]
+                atual = df.iloc[i]
+
+                alta = (
+                    anterior["EMA9"] <= anterior["EMA21"]
+                    and sinal["EMA9"] > sinal["EMA21"]
+                )
+
+                baixa = (
+                    anterior["EMA9"] >= anterior["EMA21"]
+                    and sinal["EMA9"] < sinal["EMA21"]
+                )
+
+                if quantidade == 0 and alta:
+                    entrada = saldo
+                    quantidade = (
+                        saldo*(1-taxa)
+                        / (atual["Open"]*(1+slip))
+                    )
+
+                elif quantidade > 0 and baixa:
+                    saldo = (
+                        quantidade*atual["Open"]
+                        *(1-slip)*(1-taxa)
+                    )
+
+                    operacoes.append(saldo-entrada)
+                    quantidade = 0
+
+                patrimonio = (
+                    quantidade*atual["Close"]
+                    *(1-slip)*(1-taxa)
+                    if quantidade > 0 else saldo
+                )
+
+                curva.append(patrimonio)
+
+            if quantidade > 0:
+                saldo = (
+                    quantidade*df.iloc[-1]["Close"]
+                    *(1-slip)*(1-taxa)
+                )
+                operacoes.append(saldo-entrada)
+
+            total = len(operacoes)
+            ganhos = sum(x > 0 for x in operacoes)
+
+            acerto = (
+                ganhos/total*100 if total else 0
+            )
+
+            serie = pd.Series(curva)
+            queda = (
+                (serie/serie.cummax()-1).min()*100
+            )
+
+            st.metric(
+                "Saldo final simulado",
+                f"{saldo:.2f} USDT"
+            )
+
+            st.metric(
+                "Resultado líquido",
+                f"{saldo-capital:+.2f} USDT"
+            )
+
+            st.metric("Operações encerradas", total)
+
+            st.metric(
+                "Taxa de acerto histórica",
+                f"{acerto:.1f}%" if total else "N/A"
+            )
+
+            st.metric(
+                "Queda máxima simulada",
+                f"{queda:.2f}%"
+            )
+
+            st.line_chart(serie)
+
+            st.caption(
+                f"Período: {df.iloc[60]['Time']} "
+                f"até {df.iloc[-1]['Time']}"
+            )
+
+            st.warning(
+                "Resultado histórico não garante lucro. "
+                "Este teste avalia apenas cruzamentos "
+                "de médias, não todos os alertas do radar."
+            )
+
+        except Exception as e:
+            st.error(str(e))
+
+elif pagina == "Histórico":
+
+    st.subheader("📋 Eventos registrados")
+
+    if st.session_state.historico:
+        hist = pd.DataFrame(
+            st.session_state.historico
+        )
+
+        st.dataframe(
+            hist,
+            hide_index=True,
+            use_container_width=True
+        )
+
+        st.download_button(
+            "Baixar histórico CSV",
+            hist.to_csv(index=False),
+            file_name="historico_PL.csv",
+            mime="text/csv"
+        )
+
+    else:
+        st.info("Nenhum evento nesta sessão.")
+
+    st.caption(
+        "Exporte antes de fechar o aplicativo. "
+        "O histórico não é permanente."
+    )
