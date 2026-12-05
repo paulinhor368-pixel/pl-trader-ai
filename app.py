@@ -88,32 +88,35 @@ def fit(d,fee,slip,name):
     model=RandomForestClassifier(n_estimators=40,max_depth=5,min_samples_leaf=30,random_state=42,n_jobs=1) if name=="IA Random Forest" else HistGradientBoostingClassifier(max_iter=40,max_leaf_nodes=15,random_state=42)
     return model.fit(d.loc[ok,FEATURES],y)
 
-def simulate(d,s,capital,fee,slip,exposure,stop_mult,target_mult):
+def simulate(d,s,capital,fee,slip,exposure,stop_mult,target_mult, audit=None):
     cash=capital; qty=0.; cost=0.; stop=target=0.; trades=[]; curve=[capital]; costs=0.
-    def close(price):
+    def close(price, reason):
         nonlocal cash,qty,costs
-        gross=qty*price; net=gross*(1-slip)*(1-fee); costs+=gross-net; cash+=net; trades.append(net-cost); qty=0.
+        gross=qty*price; net=gross*(1-slip)*(1-fee); costs+=gross-net; cash+=net; trades.append(net-cost)
+        if audit is not None: audit.append({"Vela UTC":str(pd.to_datetime(r.Time,unit="ms",utc=True)),"Evento":"Venda simulada","Motivo":reason,"Preço":price*(1-slip),"Quantidade":qty,"Taxa USDT":gross*(1-slip)*fee,"Slippage USDT":gross*slip,"Resultado USDT":net-cost,"Saldo":cash})
+        qty=0.
     for i,r in enumerate(d.itertuples(index=False)):
         if i==0: continue
         if qty==0 and s[i-1] and np.isfinite(d.atr.iloc[i-1]):
             cost=cash*exposure; entry=r.Open*(1+slip); qty=cost*(1-fee)/entry; cash-=cost; costs+=cost-qty*r.Open
             dist=d.atr.iloc[i-1]; stop=entry-stop_mult*dist; target=entry+target_mult*dist
+            if audit is not None: audit.append({"Vela UTC":str(pd.to_datetime(r.Time,unit="ms",utc=True)),"Evento":"Compra simulada","Motivo":"Sinal da vela anterior","Preço":entry,"Quantidade":qty,"Taxa USDT":cost*fee,"Slippage USDT":qty*(entry-r.Open),"Stop":stop,"Alvo":target,"Saldo":cash})
         if qty:
-            if r.Open<=stop: close(r.Open)
-            elif r.Open>=target: close(target)
-            elif r.Low<=stop: close(stop)
-            elif r.High>=target: close(target)
-            elif d.e9.iloc[i-1]<d.e21.iloc[i-1]: close(r.Close)
+            if r.Open<=stop: close(r.Open,"Stop na abertura")
+            elif r.Open>=target: close(target,"Alvo ATR")
+            elif r.Low<=stop: close(stop,"Stop ATR")
+            elif r.High>=target: close(target,"Alvo ATR")
+            elif d.e9.iloc[i-1]<d.e21.iloc[i-1]: close(r.Close,"Saída EMA")
             else: stop=max(stop,r.Close-stop_mult*r.atr) if np.isfinite(r.atr) else stop
         curve.append(cash+qty*r.Close*(1-slip)*(1-fee))
-    if qty: close(d.Close.iloc[-1]); curve[-1]=cash
+    if qty: close(d.Close.iloc[-1],"Fim da reprodução"); curve[-1]=cash
     a=np.array(curve); wins=sum(x>0 for x in trades); losses=-sum(x for x in trades if x<0); gains=sum(x for x in trades if x>0)
     return {'Retorno %':(cash/capital-1)*100,'Operações':len(trades),'Acerto %':100*wins/len(trades) if trades else 0,'Drawdown %':100*np.min(a/np.maximum.accumulate(a)-1),'PF':gains/losses if losses else (float('inf') if gains else 0),'Custos USDT':costs,'Saldo':cash},curve
 
 st.title('📡 PL Trader AI 8.0 PRO'); st.caption('Binance Spot • laboratório experimental • nenhuma ordem real')
 for k,v in [('approved',{}),('paper',{}),('events',[])]:
     if k not in st.session_state: st.session_state[k]=v
-page=st.radio('Menu',['Radar','Gráfico','Backtest Pro','Paper Trading','Histórico'],horizontal=True)
+page=st.radio('Menu',['Radar','Gráfico','Backtest Pro','Paper Trading','Simulador Acelerado','Histórico'],horizontal=True)
 if page=='Backtest Pro':
     symbols=st.multiselect('Pares Binance',['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT','ADAUSDT','LINKUSDT','DOGEUSDT'],default=['BTCUSDT'])
     tfs=st.multiselect('Intervalos',list(SEC),default=['15m'])
@@ -282,6 +285,40 @@ elif page=='Paper Trading':
                 else: st.info('Condições presentes, mas sem novo evento de entrada nesta vela.')
             except Exception as e: st.error(str(e))
         paper()
+elif page=='Simulador Acelerado':
+    st.subheader('Reprodução histórica — dinheiro fictício')
+    st.warning('Teste técnico retrospectivo, não valida rentabilidade. Nenhuma ordem real.')
+    symbol=st.selectbox('Moeda',['SOLUSDT','BTCUSDT','ETHUSDT','BNBUSDT','XRPUSDT','ADAUSDT','LINKUSDT','DOGEUSDT'])
+    tf=st.selectbox('Intervalo',['1m','3m','5m','15m'])
+    days=st.selectbox('Período em dias',[1,3,7])
+    name=st.selectbox('Estratégia',NAMES[:6],index=4)
+    st.caption('100 USDT fictícios • exposição 10% • taxa 0,10% e slippage 0,05% por lado • stop 2 ATR • alvo 3 ATR. Stop tem prioridade se ambos os níveis forem atingidos na mesma vela. Posição restante encerrada ao final.')
+    if st.button('Executar simulação acelerada'):
+        st.session_state.pop('replay_result',None)
+        try:
+            with st.spinner('Carregando velas e reproduzindo operações...'):
+                d=dataset(symbol,tf,days)
+                if len(d)<2: raise ValueError('Velas insuficientes')
+                audit=[]
+                sig=signals(d,name)
+                result,curve=simulate(d,sig,100.,.001,.0005,.1,2.,3.,audit=audit)
+                events=[dict(e,Modo='Reprodução histórica',Moeda=symbol,Intervalo=tf,Estratégia=name) for e in audit]
+                st.session_state.events.extend(events)
+                st.session_state.replay_result=(symbol,tf,name,len(d),int(sig.sum()),result,curve,events)
+        except Exception as e: st.error(str(e))
+    if 'replay_result' in st.session_state:
+        sy,interval,strategy,n,ns,result,curve,events=st.session_state.replay_result
+        st.caption(f'{sy} • {interval} • {strategy} • {n} velas • {ns} sinais')
+        st.metric('Saldo final fictício',f"{result['Saldo']:.4f} USDT")
+        st.metric('Resultado líquido',f"{result['Retorno %']:.3f}%")
+        st.metric('Operações encerradas',result['Operações'])
+        st.metric('Custos estimados (taxa + slippage)',f"{result['Custos USDT']:.4f} USDT")
+        st.line_chart(curve)
+        if events:
+            table=pd.DataFrame(events)
+            st.dataframe(table,hide_index=True)
+            st.download_button('Baixar operações da reprodução',table.to_csv(index=False),'replay.csv')
+        else: st.info('Nenhuma operação neste período. Não foram forçadas entradas.')
 else:
     hist=pd.DataFrame(st.session_state.events); st.dataframe(hist); st.download_button('Exportar CSV',hist.to_csv(index=False),'paper.csv')
 st.caption('Histórico e aprovação temporários por sessão. Filtro de ativos não exaustivo. Resultados não garantem lucro futuro.')
