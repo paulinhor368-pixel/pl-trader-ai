@@ -66,6 +66,16 @@ def dataset(symbol,tf,days=0):
     h=h[['End','e9','e21']].rename(columns={'e9':'higher9','e21':'higher21'})
     return pd.merge_asof(d,h,on='End',direction='backward')
 
+def market_regime(d, fee=.001, slip=.0005):
+    x=d.copy()
+    valid=x[['adx','e9','e21','atr_pct','vol','Close','vwap']].notna().all(axis=1)
+    up=(x.adx>=20)&(x.e9>x.e21)&(x.Close>x.vwap)
+    down=(x.adx>=20)&(x.e9<x.e21)&(x.Close<x.vwap)
+    x['regime']=np.select([~valid,up,down,x.adx<20],['Indisponível','Alta','Baixa','Lateral'],default='Transição')
+    x['vol_ok']=valid&(x.vol>=1)
+    x['atr_ok']=valid&(x.atr_pct>=2*(fee+slip))
+    return x
+
 def signals(d,name,model=None,threshold=.5):
     trend=(d.adx>=20)&(d.e9>d.e21); cross=(d.e9>d.e21)&(d.e9.shift()<=d.e21.shift())
     if name=='EMA': s=cross
@@ -116,7 +126,7 @@ def simulate(d,s,capital,fee,slip,exposure,stop_mult,target_mult, audit=None):
 st.title('📡 PL Trader AI 8.0 PRO'); st.caption('Binance Spot • laboratório experimental • nenhuma ordem real')
 for k,v in [('approved',{}),('paper',{}),('events',[])]:
     if k not in st.session_state: st.session_state[k]=v
-page=st.radio('Menu',['Radar','Gráfico','Backtest Pro','Paper Trading','Simulador Acelerado','Laboratório de Estratégias','Histórico'],horizontal=True)
+page=st.radio('Menu',['Radar','Gráfico','Backtest Pro','Paper Trading','Simulador Acelerado','Laboratório de Estratégias','Detector de Mercado','Histórico'],horizontal=True)
 if page=='Backtest Pro':
     symbols=st.multiselect('Pares Binance',['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT','ADAUSDT','LINKUSDT','DOGEUSDT'],default=['BTCUSDT'])
     tfs=st.multiselect('Intervalos',list(SEC),default=['15m'])
@@ -336,6 +346,61 @@ elif page=='Laboratório de Estratégias':
             st.caption('O teste final não é garantia de desempenho futuro nem necessariamente inédito em relação a outras execuções. Nenhuma aprovação automática é concedida.')
             st.subheader('Relatório completo'); st.dataframe(report,hide_index=True)
             st.download_button('Baixar laboratório CSV',report.to_csv(index=False),'laboratorio.csv')
+elif page=='Detector de Mercado':
+    st.subheader('Detector Inteligente de Mercado')
+    st.caption('Regras experimentais, não previsões. Apenas velas fechadas; nenhuma ordem real. Não altera as estratégias existentes.')
+    symbol=st.selectbox('Moeda do detector',['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT','ADAUSDT','LINKUSDT','DOGEUSDT'])
+    auto=st.toggle('Atualizar detector a cada 60 segundos')
+    @st.fragment(run_every='60s' if auto else None)
+    def detector():
+        st.button('Consultar mercado')
+        try:
+            frames={}; rows=[]
+            for tf in ['15m','30m','1h']:
+                d=market_regime(load(symbol,tf)); r=d.iloc[-1]
+                fresh=0<=time.time()*1000-r.End<=SEC[tf]*1000+60000
+                frames[tf]=d
+                rows.append({'Intervalo':tf,'Regime':r.regime if fresh else 'Dados atrasados','Preço fechado':r.Close,'ADX':r.adx,'RSI':r.rsi,'ATR %':100*r.atr_pct,'Volume x':r.vol,'ATR supera custo estimado':bool(r.atr_ok) and fresh,'Volume suficiente':bool(r.vol_ok) and fresh,'Vela UTC':pd.to_datetime(r.End,unit='ms',utc=True)})
+            table=pd.DataFrame(rows)
+            st.caption('Consulta: '+pd.Timestamp.now(tz='America/Sao_Paulo').strftime('%d/%m %H:%M:%S'))
+            regimes=table.Regime.tolist()
+            consensus=regimes[0] if len(set(regimes))==1 and regimes[0] in ['Alta','Baixa','Lateral'] else 'Sem consenso'
+            st.metric('Regime nos três intervalos',consensus)
+            ok=consensus=='Alta' and bool(table['ATR supera custo estimado'].all()) and bool(table['Volume suficiente'].all())
+            st.info('Filtros experimentais atendidos para investigação histórica.' if ok else 'Filtros experimentais não atendidos; sem indicação de entrada.')
+            st.dataframe(table,hide_index=True)
+            st.caption('Alta/baixa: ADX ≥ 20, médias EMA 9/21 e preço relativo ao VWAP alinhados. Lateral: ADX < 20. Volume ≥ média anterior de 20 velas. ATR ≥ 0,30% (custo aproximado de ida e volta); ATR não garante movimento realizável.')
+            st.download_button('Baixar diagnóstico de mercado',table.to_csv(index=False),'detector.csv')
+        except Exception as e: st.error(f'Consulta indisponível: {e}')
+    detector()
+    st.subheader('Comparação histórica dos filtros')
+    st.caption('Compara a mesma estratégia com e sem filtro, no mesmo período. Dados podem coincidir com testes anteriores; não é validação independente.')
+    days=st.selectbox('Dias de comparação',[7,15,30,60],index=2)
+    tf=st.selectbox('Intervalo de comparação',['15m','30m'])
+    name=st.selectbox('Estratégia de comparação',NAMES[:6])
+    if st.button('Comparar filtros historicamente'):
+        st.session_state.pop('detector_comparison',None)
+        try:
+            with st.spinner('Carregando velas e comparando filtros...'):
+                d=market_regime(dataset(symbol,tf,days)); allowed=(d.regime=='Alta')&d.vol_ok&d.atr_ok
+                for higher in ['15m','30m','1h']:
+                    if SEC[higher]<=SEC[tf]: continue
+                    h=market_regime(load(symbol,higher,days+2))[['End','regime']].rename(columns={'End':'higher_end','regime':'regime_'+higher})
+                    d=pd.merge_asof(d,h,left_on='End',right_on='higher_end',direction='backward',tolerance=SEC[higher]*1000)
+                    allowed=allowed & d['regime_'+higher].eq('Alta'); d=d.drop(columns='higher_end')
+                sig=signals(d,name); filtered=sig & allowed.to_numpy(dtype=bool)
+                results=[]
+                for label,ss in [('Original',sig),('Com filtros',filtered)]:
+                    r,_=simulate(d,ss,100.,.001,.0005,.1,2.,3.)
+                    results.append({'Modo':label,'Sinais':int(ss.sum()),**r})
+                st.session_state.detector_comparison=(symbol,tf,days,name,pd.DataFrame(results))
+        except Exception as e: st.error(str(e))
+    if 'detector_comparison' in st.session_state:
+        sy,interval,period,strategy,table=st.session_state.detector_comparison
+        st.caption(f'{sy} • {interval} • {period} dias • {strategy}')
+        st.dataframe(table,hide_index=True)
+        st.download_button('Baixar comparação',table.to_csv(index=False),'comparacao_filtros.csv')
+        st.warning('Resultados exploratórios. Nenhuma aprovação automática. O filtro histórico usa o intervalo escolhido e os superiores disponíveis, sem consultar velas futuras.')
 elif page=='Simulador Acelerado':
     st.subheader('Reprodução histórica — dinheiro fictício')
     st.warning('Teste técnico retrospectivo, não valida rentabilidade. Nenhuma ordem real.')
